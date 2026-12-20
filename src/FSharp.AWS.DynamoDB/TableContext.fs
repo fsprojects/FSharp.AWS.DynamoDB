@@ -70,7 +70,7 @@ module internal Streaming =
         | Streaming.Enabled svt -> StreamSpecification(StreamEnabled = true, StreamViewType = svt)
         | Streaming.Disabled -> StreamSpecification(StreamEnabled = false)
     let applyToCreateRequest (req: CreateTableRequest) (Spec spec) = req.StreamSpecification <- spec
-    let private isStreamEnabled (x: StreamSpecification) = x.StreamEnabled.GetValueOrDefault false
+    let private isStreamEnabled (x: StreamSpecification) = isTrue x.StreamEnabled
     let requiresUpdate (desc: TableDescription) =
         function
         | Streaming.Disabled ->
@@ -239,13 +239,13 @@ module internal ContinuationToken =
         for KeyValue(name, av) in key |> Seq.sortBy _.Key do
             w.Write name
             // Key attributes can only be strings, numbers or binary
-            if av.S <> null then
+            if av.IsSSet then
                 w.Write 'S'B
                 w.Write av.S
-            elif av.N <> null then
+            elif av.IsNSet then
                 w.Write 'N'B
                 w.Write av.N
-            elif av.B <> null then
+            elif av.IsBSet then
                 let bytes = av.B.ToArray()
                 w.Write 'B'B
                 w.Write bytes.Length
@@ -1761,7 +1761,6 @@ module Scripting =
         /// <param name="key">Key of item to be fetched.</param>
         /// <param name="projection">Projection expression to be applied to item.</param>
         member t.TryGetItemProjected(key: TableKey, projection: Expr<'TRecord -> 'TProjection>) : 'TProjection option =
-            // TOCONSIDER implement in terms of Async equivalent as per the rest
             t.TryGetItemProjected(key, t.Template.PrecomputeProjectionExpr projection)
 
 

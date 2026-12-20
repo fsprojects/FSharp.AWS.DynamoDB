@@ -9,7 +9,7 @@ open Amazon.DynamoDBv2.Model
 
 type AttributeValue with
 
-    member inline x.IsNULL = x.NULL.GetValueOrDefault false
+    member inline x.IsNULL = isTrue x.NULL
     member inline x.IsBSet = x.B <> null
     member inline x.IsNSet = x.N <> null
     member inline x.IsSSet = x.S <> null
@@ -18,7 +18,7 @@ type AttributeValue with
         if av.IsNULL then
             "{ NULL = true }"
         elif av.IsBOOLSet then
-            sprintf "{ BOOL = %b }" (av.BOOL.GetValueOrDefault false)
+            sprintf "{ BOOL = %b }" (isTrue av.BOOL)
         elif av.IsSSet then
             sprintf "{ S = %s }" av.S
         elif av.IsNSet then
@@ -58,9 +58,9 @@ type AttributeValueComparer() =
             areEqual
 
     static let rec areEqualAttributeValues (av: AttributeValue) (av': AttributeValue) =
-        if av.NULL.HasValue then
+        if hasValue av.NULL then
             av'.NULL = av.NULL
-        elif av.BOOL.HasValue then
+        elif hasValue av.BOOL then
             av'.BOOL = av.BOOL
         elif av.IsSSet then
             av'.IsSSet && av.S = av'.S
@@ -93,7 +93,7 @@ type AttributeValueComparer() =
         h
 
     static let rec getAttributeValueHashCode (av: AttributeValue) =
-        if av.NULL.HasValue then
+        if hasValue av.NULL then
             0
         elif av.IsBOOLSet then
             hash av.BOOL

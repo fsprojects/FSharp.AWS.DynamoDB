@@ -23,7 +23,7 @@ type BoolPickler() =
     override _.Pickle b = AttributeValue(BOOL = b) |> Some
     override _.UnPickle a =
         if a.IsBOOLSet then
-            a.BOOL.GetValueOrDefault false
+            isTrue a.BOOL
         else
             invalidCast a
 
