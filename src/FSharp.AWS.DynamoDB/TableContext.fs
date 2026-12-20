@@ -973,7 +973,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
                 queryAsync
                     keyCondition.Conditional
                     filterCondition
-                    None
+                    (Some projection.ProjectionExpr)
                     limit
                     consistentRead
                     scanIndexForward
@@ -1118,7 +1118,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
                 queryPaginatedAsync
                     keyCondition.Conditional
                     filterCondition
-                    None
+                    (Some projection.ProjectionExpr)
                     (LimitType.DefaultOrCount limit)
                     exclusiveStartKey
                     consistentRead

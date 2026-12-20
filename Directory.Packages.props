@@ -3,7 +3,7 @@
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
   </PropertyGroup>
   <ItemGroup>
-    <PackageVersion Include="AWSSDK.DynamoDBv2" Version="4.0.13" />
+    <PackageVersion Include="AWSSDK.DynamoDBv2" Version="4.0.15" />
     <PackageVersion Include="DotNet.ReproducibleBuilds" Version="1.2.39" />
     <PackageVersion Include="FsCheck" Version="2.16.6" />
     <PackageVersion Include="FSharp.Core" Version="6.0.7" />

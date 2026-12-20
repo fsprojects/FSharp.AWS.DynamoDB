@@ -2,6 +2,10 @@
 * **Breaking** Removed obsolete table creation/initialization methods (`TableContext.Create`, `TableContext.CreateAsync`, `UpdateProvisionedThroughputAsync` and `VerifyTableAsync`)
 * **Breaking** Removed `metricsCollector` - use the Activity/OpenTelemetry support for observability instead (TODO: Make a call on custom vs AWS OpenTelemetry)
 
+### 0.13.2-beta
+* Bump AWS DynamoDbv2 version to avoid [this data corruption bug](https://github.com/aws/aws-sdk-net/issues/4502) (thanks @njlr) [#89](https://github.com/fsprojects/FSharp.AWS.DynamoDB/pull/89)
+* Fixed a bug where some projected queries fetch the full item (thanks @jfjonsson) [#90](https://github.com/fsprojects/FSharp.AWS.DynamoDB/issues/90)
+
 ### 0.13.1-beta
 * Fixed what looks like a decade-old encoding bug with Number Sets (thanks @njlr) [#87](https://github.com/fsprojects/FSharp.AWS.DynamoDB/pull/87)
 * Added some additional null checks for AWSSDKv4 (thanks again @njlr) [#88](https://github.com/fsprojects/FSharp.AWS.DynamoDB/pull/88)
