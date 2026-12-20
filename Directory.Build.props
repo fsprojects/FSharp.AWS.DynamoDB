@@ -5,6 +5,13 @@
         <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
     </PropertyGroup>
 
+    <!-- Reproducible builds: embedded PDB + SourceLink; set CI=true for local release builds to strip local paths -->
+    <PropertyGroup>
+        <DebugType>embedded</DebugType>
+        <PublishRepositoryUrl>true</PublishRepositoryUrl>
+        <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true' Or '$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    </PropertyGroup>
+
     <!-- NuGet Metadata -->
     <PropertyGroup>
         <GenerateDocumentationFile>true</GenerateDocumentationFile>

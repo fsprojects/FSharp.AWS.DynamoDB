@@ -300,15 +300,15 @@ DynamoDB request spans are exposed via `System.Diagnostics.Activity`s, which all
 For example, OpenTelemetry can be configured with something like:
 
 ```fsharp
-    services
-        .AddOpenTelemetry()
-        .WithTracing(fun provider ->
-            .AddService("FSharp.AWS.DynamoDB")
-            .AddOltpExporter(fun options ->
-                options.Endpoint <- "Your OLTP endpoint"
-            )
-            .AddConsoleExporter() |> ignore
-        )
+services
+    .AddOpenTelemetry()
+    .WithTracing(fun tracing ->
+        tracing
+            .AddSource("FSharp.AWS.DynamoDB")
+            .AddOtlpExporter(fun options -> options.Endpoint <- Uri "http://your-otlp-endpoint:4317")
+            .AddConsoleExporter()
+        |> ignore)
+|> ignore
 ```
 
 ## Read consistency

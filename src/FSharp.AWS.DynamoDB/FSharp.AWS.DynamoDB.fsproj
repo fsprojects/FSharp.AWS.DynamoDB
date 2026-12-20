@@ -4,7 +4,6 @@
     <OutputPath>..\..\bin\</OutputPath>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="AssemblyInfo.fs" />
     <Compile Include="Utils\Utils.fs" />
     <Compile Include="Utils\DynamoUtils.fs" />
     <Compile Include="Types.fs" />
@@ -28,7 +27,9 @@
     <None Include="Script.fsx" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="DotNet.ReproducibleBuilds" PrivateAssets="All" />
+    <InternalsVisibleTo Include="FSharp.AWS.DynamoDB.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Unquote" />
     <PackageReference Include="AWSSDK.DynamoDBv2" />
     <PackageReference Include="FSharp.Core" />

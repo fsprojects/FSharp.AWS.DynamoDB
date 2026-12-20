@@ -16,8 +16,6 @@ System.Environment.GetCommandLineArgs()
 #r "nuget: Fake.Core.Process"
 #r "nuget: Fake.DotNet.Cli"
 #r "nuget: Fake.Core.ReleaseNotes"
-#r "nuget: Fake.DotNet.AssemblyInfoFile"
-#r "nuget: Fake.DotNet.Paket"
 #r "nuget: Fake.Tools.Git"
 #r "nuget: Fake.Core.Environment"
 #r "nuget: Fake.Core.UserInput"
@@ -36,12 +34,10 @@ open Fake.Core.TargetOperators
 open Fake.Api
 
 // --------------------------------------------------------------------------------------
-// Information about the project to be used at NuGet and in AssemblyInfo files
+// Information about the project to be used at NuGet
 // --------------------------------------------------------------------------------------
 
 let project = "FSharp.AWS.DynamoDB"
-
-let summary = "An F# wrapper over the standard Amazon.DynamoDB library"
 
 let gitOwner = "fsprojects"
 let gitName = "FSharp.AWS.DynamoDB"
@@ -83,40 +79,19 @@ let DoNothing = ignore
 
 Target.create "Clean" (fun _ -> Shell.cleanDirs [ buildDir; nugetDir ])
 
-Target.create "AssemblyInfo" (fun _ ->
-    let getAssemblyInfoAttributes projectName =
-        [ AssemblyInfo.Title projectName
-          AssemblyInfo.Product project
-          AssemblyInfo.Description summary
-          AssemblyInfo.Version release.AssemblyVersion
-          AssemblyInfo.FileVersion release.AssemblyVersion
-          AssemblyInfo.InternalsVisibleTo(projectName + ".Tests") ]
-
-    let getProjectDetails (projectPath: string) =
-        let projectName = System.IO.Path.GetFileNameWithoutExtension(projectPath)
-        (projectPath, projectName, System.IO.Path.GetDirectoryName(projectPath), (getAssemblyInfoAttributes projectName))
-
-    !! "src/**/*.??proj"
-    |> Seq.map getProjectDetails
-    |> Seq.iter (fun (projFileName, _, folderName, attributes) ->
-        match projFileName with
-        | proj when proj.EndsWith("fsproj") -> AssemblyInfoFile.createFSharp (folderName </> "AssemblyInfo.fs") attributes
-        | proj when proj.EndsWith("csproj") ->
-            AssemblyInfoFile.createCSharp ((folderName </> "Properties") </> "AssemblyInfo.cs") attributes
-        | proj when proj.EndsWith("vbproj") ->
-            AssemblyInfoFile.createVisualBasic ((folderName </> "My Project") </> "AssemblyInfo.vb") attributes
-        | _ -> ()))
-
-
 Target.create "Restore" (fun _ -> DotNet.restore id ""
 //exec "dotnet" "restore" "."
 )
 
 Target.create "Build" (fun _ ->
-    DotNet.build id ""
+    DotNet.build
+        (fun p ->
+            { p with
+                MSBuildParams = { p.MSBuildParams with Properties = [ ("Version", release.NugetVersion) ] } })
+        ""
     exec "dotnet" "restore" ".")
 
-Target.create "Test" (fun _ -> exec "dotnet" @"test --configuration Release tests/FSharp.AWS.DynamoDB.Tests" ".")
+Target.create "Test" (fun _ -> exec "dotnet" $"test --configuration Release -p:Version={release.NugetVersion} tests/FSharp.AWS.DynamoDB.Tests" ".")
 
 // TODO: FSharp.Formatting docs
 Target.create "Docs" DoNothing
@@ -146,10 +121,7 @@ Target.create "Pack" (fun _ ->
                     { p.MSBuildParams with
                         Properties =
                             [ ("Version", release.NugetVersion)
-                              ("PackageReleaseNotes", String.concat "\n" release.Notes)
-                              // ("IncludeSymbols", "true")
-                              // ("SymbolPackageFormat", "snupkg") // https://github.com/fsprojects/Paket/issues/3685
-                              ] } })
+                              ("PackageReleaseNotes", String.concat "\n" release.Notes) ] } })
         "FSharp.AWS.DynamoDB.sln")
 
 Target.create "ReleaseGitHub" (fun _ ->
@@ -210,9 +182,9 @@ Target.create "Default" DoNothing
 Target.create "ReleaseInternal" DoNothing
 Target.create "Release" DoNothing
 
-"Clean" ==> "AssemblyInfo" ==> "Restore" ==> "Build" ==> "Test" ==> "Default"
+"Clean" ==> "Restore" ==> "Build" ==> "Test" ==> "Default"
 
-"Clean" ==> "AssemblyInfo" ==> "Restore" ==> "BuildRelease" ==> "Docs"
+"Clean" ==> "Restore" ==> "BuildRelease" ==> "Docs"
 
 "Default" ==> "Pack" ==> "PushInternal" ==> "ReleaseInternal"
 
