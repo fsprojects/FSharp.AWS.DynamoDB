@@ -1,6 +1,6 @@
 ### 1.0.0-alpha
 * **Breaking** Removed obsolete table creation/initialization methods (`TableContext.Create`, `TableContext.CreateAsync`, `UpdateProvisionedThroughputAsync` and `VerifyTableAsync`)
-* **Breaking** Removed `metricsCollector` - use the Activity/OpenTelemetry support for observability instead (TODO: Make a call on custom vs AWS OpenTelemetry)
+* **Breaking** Removed `metricsCollector` - consumed capacity is now published via the `FSharp.AWS.DynamoDB` OpenTelemetry meter
 
 ### 0.13.2-beta
 * Bump AWS DynamoDbv2 version to avoid [this data corruption bug](https://github.com/aws/aws-sdk-net/issues/4502) (thanks @njlr) [#89](https://github.com/fsprojects/FSharp.AWS.DynamoDB/pull/89)

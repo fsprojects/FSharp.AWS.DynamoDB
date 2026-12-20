@@ -10,7 +10,6 @@ open FSharp.AWS.DynamoDB.Scripting
 
 open Amazon.DynamoDBv2.Model
 open System.Diagnostics.Metrics
-open System.Diagnostics
 open System.Collections.Generic
 
 type DiagnosticsRecord =
@@ -45,26 +44,28 @@ type Tests(fixture: TableFixture) =
 
     let (|ExpectedTableName|_|) name = if name = fixture.TableName then Some() else None
 
+    // Measurements arrive from every test class running in parallel, so keep only this fixture's table
+    let capacityMeasurements = Collections.Concurrent.ConcurrentQueue<float * KeyValuePair<string, obj>[]>()
     let capacityListener = new MeterListener()
-    let activityListener = new ActivityListener()
 
-    let capacityMeasurements = ResizeArray<Measurement<float>>()
-    let activities = ResizeArray<Activity>()
-
-    do capacityListener.EnableMeasurementEvents Meter.consumedCapacity
     do
         capacityListener.SetMeasurementEventCallback(
-            MeasurementCallback(fun _ value tags _ -> capacityMeasurements.Add(Measurement(value, tags)))
+            MeasurementCallback(fun _ value tags _ ->
+                let tags = tags.ToArray()
+                if tags |> Array.exists (fun t -> t.Key = "db.collection.name" && string t.Value = fixture.TableName) then
+                    capacityMeasurements.Enqueue((value, tags)))
         )
-    do activityListener.ShouldListenTo <- fun asrc -> asrc.Name = "FSharp.AWS.DynamoDB"
-    do activityListener.ActivityStopped <- fun a -> activities.Add a
-    do ActivitySource.AddActivityListener activityListener
+        capacityListener.EnableMeasurementEvents Meter.consumedCapacity
 
-    let clearMetrics () =
-        capacityMeasurements.Clear()
-        activities.Clear()
+    let tagValue key (tags: KeyValuePair<string, obj>[]) =
+        tags |> Array.tryFind (fun t -> t.Key = key) |> Option.map (fun t -> string t.Value)
 
-    let isTagSet tag (tags: KeyValuePair<string, string> seq) = tags |> Seq.exists (fun t -> t.Key = tag)
+    /// Capacity values recorded for the operation, with their capacity type
+    let measurementsFor (operation: string) =
+        capacityMeasurements
+        |> Seq.filter (fun (_, tags) -> tagValue "db.operation.name" tags = Some operation)
+        |> Seq.map (fun (value, tags) -> tagValue "aws.dynamodb.capacity_type" tags, value)
+        |> Seq.toList
 
     [<Fact>]
     let ``Collect Metrics on TryGetItem`` () = task {
@@ -73,8 +74,7 @@ type Tests(fixture: TableFixture) =
             table.TryGetItemAsync(key = TableKey.Combined(nonExistentHk, 0))
 
         None =! result
-        test <@ activities.Count > 0 @>
-        test <@ capacityMeasurements.Count > 0 @>
+        test <@ measurementsFor "GetItem" |> List.exists (fun (t, v) -> t = Some "read" && v > 0.0) @>
     }
 
     [<Fact>]
@@ -82,9 +82,21 @@ type Tests(fixture: TableFixture) =
         let item = mkItem (guid ()) (guid ()) 0
         let _ = table.PutItem item
 
-        test <@ activities.Count > 0 @>
-        // test <@ activities |> Seq.forall (fun a -> a.Tags |> isTagSet "aws.dynamodb.table_names") @>
-        test <@ capacityMeasurements.Count > 0 @>
+        test <@ measurementsFor "PutItem" |> List.exists (fun (t, v) -> t = Some "write" && v > 0.0) @>
+
+    [<Fact>]
+    let ``Use the read and write split when DynamoDB provides it`` () =
+        // DynamoDB Local only returns the total, so simulate a response with the split
+        let capacity =
+            ConsumedCapacity(TableName = fixture.TableName, CapacityUnits = 3.0, ReadCapacityUnits = 1.0, WriteCapacityUnits = 2.0)
+        Meter.recordConsumedCapacity "SplitCapacity" capacity
+
+        test <@ measurementsFor "SplitCapacity" |> List.sort = [ Some "read", 1.0; Some "write", 2.0 ] @>
+
+    [<Fact>]
+    let ``Advise capacity-sized histogram buckets`` () =
+        let boundaries = Meter.consumedCapacity.Advice.HistogramBucketBoundaries |> Seq.toList
+        test <@ boundaries.Head = 0.5 && List.last boundaries = 1024.0 @>
 
     let compile = table.Template.PrecomputeConditionalExpr
 

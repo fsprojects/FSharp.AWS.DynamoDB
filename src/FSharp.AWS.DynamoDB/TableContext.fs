@@ -94,8 +94,7 @@ module internal CreateTableRequest =
         req
 
     let execute (client: IAmazonDynamoDB) (request: CreateTableRequest) (ct: CancellationToken) : Task<CreateTableResponse> = task {
-        use activity = Activity.startTableActivity request.TableName "CreateTable"
-        return! client.CreateTableAsync(request, ct) |> Task.addActivityException activity
+        return! client.CreateTableAsync(request, ct)
     }
 
 module internal UpdateTableRequest =
@@ -122,16 +121,14 @@ module internal UpdateTableRequest =
             if customize request then Some request else None
 
     let execute (client: IAmazonDynamoDB) (request: UpdateTableRequest) (ct: CancellationToken) : Task<TableDescription> = task {
-        use activity = Activity.startTableActivity request.TableName "UpdateTable"
-        let! response = client.UpdateTableAsync(request, ct) |> Task.addActivityException activity
+        let! response = client.UpdateTableAsync(request, ct)
         return response.TableDescription
     }
 
 module internal Provisioning =
 
     let tryDescribe (client: IAmazonDynamoDB, tableName: string, ct: CancellationToken) : Task<TableDescription option> = task {
-        use activity = Activity.startTableActivity tableName "DescribeTable"
-        let! td = client.DescribeTableAsync(tableName, ct) |> Task.addActivityException activity
+        let! td = client.DescribeTableAsync(tableName, ct)
         return
             match td.Table with
             | t when t.TableStatus = TableStatus.ACTIVE -> Some t
@@ -234,15 +231,15 @@ module Precondition =
 [<Sealed; AutoSerializable(false)>]
 type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string, template: RecordTemplate<'TRecord>) =
 
-    let returnConsumedCapacity =
-        if Activity.hasListeners () then
+    let returnConsumedCapacity () =
+        if Meter.isEnabled () then
             ReturnConsumedCapacity.TOTAL
         else
             ReturnConsumedCapacity.NONE
 
     let tryGetItemAsync (key: TableKey) (consistentRead: bool option) (proj: ProjectionExpr.ProjectionExpr option) (ct: CancellationToken) = task {
         let kav = template.ToAttributeValues(key)
-        let request = GetItemRequest(tableName, kav, ReturnConsumedCapacity = returnConsumedCapacity)
+        let request = GetItemRequest(tableName, kav, ReturnConsumedCapacity = returnConsumedCapacity ())
         match proj with
         | None -> ()
         | Some proj ->
@@ -272,7 +269,6 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
         =
         task {
             let consistentRead = defaultArg consistentRead false
-            use activity = Activity.startTableActivity tableName "BatchGetItem" |> Activity.addConsistentRead consistentRead
             let kna = KeysAndAttributes(AttributesToGet = ResizeArray(), Keys = ResizeArray())
             kna.AttributesToGet.AddRange(template.Info.Properties |> Seq.map _.Name)
             kna.Keys.AddRange(keys |> Seq.map template.ToAttributeValues)
@@ -283,12 +279,11 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
                 let writer = AttributeWriter(Dictionary(), null)
                 kna.ProjectionExpression <- projExpr.Write writer
                 kna.ExpressionAttributeNames <- writer.Names
-                activity |> Activity.addProjection kna.ProjectionExpression |> ignore
 
-            let request = BatchGetItemRequest(ReturnConsumedCapacity = returnConsumedCapacity, RequestItems = Dictionary())
+            let request = BatchGetItemRequest(ReturnConsumedCapacity = returnConsumedCapacity (), RequestItems = Dictionary())
             request.RequestItems[tableName] <- kna
 
-            let! response = client.BatchGetItemAsync(request, ct) |> Task.addActivityException activity
+            let! response = client.BatchGetItemAsync(request, ct)
 
             if response.ConsumedCapacity <> null then
                 response.ConsumedCapacity |> Seq.iter (Meter.recordConsumedCapacity "BatchGetItem")
@@ -327,14 +322,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
         let mutable lastEvaluatedKey: Dictionary<string, AttributeValue> option = None
 
         let rec aux last = task {
-            use activity =
-                Activity.startTableActivity tableName "Query"
-                |> Activity.addConsistentRead (defaultArg consistentRead false)
-                |> Activity.addScanIndexForward (defaultArg scanIndexForward true)
-                |> Activity.addIndexName keyCondition.IndexName
-                |> Activity.addLimit (limit.GetCount())
-
-            let request = QueryRequest(tableName, ReturnConsumedCapacity = returnConsumedCapacity)
+            let request = QueryRequest(tableName, ReturnConsumedCapacity = returnConsumedCapacity ())
             keyCondition.IndexName |> Option.iter (fun name -> request.IndexName <- name)
             let writer = AttributeWriter()
             request.KeyConditionExpression <- keyCondition.Write writer
@@ -347,7 +335,6 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             | None -> ()
             | Some pe ->
                 request.ProjectionExpression <- pe.Write writer
-                Activity.addProjection request.ProjectionExpression activity |> ignore
 
             limit.GetCount() |> Option.iter (fun l -> request.Limit <- l - downloaded.Count)
             consistentRead |> Option.iter (fun cr -> request.ConsistentRead <- cr)
@@ -357,15 +344,13 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             request.ExpressionAttributeNames <- writer.Names
             request.ExpressionAttributeValues <- writer.Values
 
-            let! response = client.QueryAsync(request, ct) |> Task.addActivityException activity
+            let! response = client.QueryAsync(request, ct)
 
             if response.ConsumedCapacity <> null then
                 Meter.recordConsumedCapacity "Query" response.ConsumedCapacity
 
             if response.Items <> null then
                 downloaded.AddRange response.Items
-
-            Activity.stop activity // Explicitly stop activity as it is still in scope
 
             if response.LastEvaluatedKey <> null && response.LastEvaluatedKey.Count > 0 then
                 lastEvaluatedKey <- Some response.LastEvaluatedKey
@@ -425,12 +410,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
         let mutable lastEvaluatedKey: Dictionary<string, AttributeValue> option = None
 
         let rec aux last = task {
-            use activity =
-                Activity.startTableActivity tableName "Scan"
-                |> Activity.addConsistentRead (defaultArg consistentRead false)
-                |> Activity.addLimit (limit.GetCount())
-
-            let request = ScanRequest(tableName, ReturnConsumedCapacity = returnConsumedCapacity)
+            let request = ScanRequest(tableName, ReturnConsumedCapacity = returnConsumedCapacity ())
             let writer = AttributeWriter()
             match filterCondition with
             | None -> ()
@@ -440,7 +420,6 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             | None -> ()
             | Some pe ->
                 request.ProjectionExpression <- pe.Write writer
-                Activity.addProjection request.ProjectionExpression activity |> ignore
 
             limit.GetCount() |> Option.iter (fun l -> request.Limit <- l - downloaded.Count)
             consistentRead |> Option.iter (fun cr -> request.ConsistentRead <- cr)
@@ -449,7 +428,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             request.ExpressionAttributeNames <- writer.Names
             request.ExpressionAttributeValues <- writer.Values
 
-            let! response = client.ScanAsync(request, ct) |> Task.addActivityException activity
+            let! response = client.ScanAsync(request, ct)
 
             if response.ConsumedCapacity <> null then
                 Meter.recordConsumedCapacity "Scan" response.ConsumedCapacity
@@ -525,9 +504,8 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="ct">Task cancellation token.</param>
     member _.PutItemAsync(item: 'TRecord, ?precondition: ConditionExpression<'TRecord>, ?ct: CancellationToken) : Task<TableKey> = task {
         let attrValues = template.ToAttributeValues(item)
-        use activity = Activity.startTableActivity tableName "PutItem"
         let request =
-            PutItemRequest(tableName, attrValues, ReturnValues = ReturnValue.NONE, ReturnConsumedCapacity = returnConsumedCapacity)
+            PutItemRequest(tableName, attrValues, ReturnValues = ReturnValue.NONE, ReturnConsumedCapacity = returnConsumedCapacity ())
         match precondition with
         | Some pc ->
             let writer = AttributeWriter()
@@ -539,7 +517,6 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
 
         let! response =
             client.PutItemAsync(request, defaultArg ct CancellationToken.None)
-            |> Task.addActivityException activity
         if response.ConsumedCapacity <> null then
             Meter.recordConsumedCapacity "PutItem" response.ConsumedCapacity
 
@@ -561,7 +538,6 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="items">Items to be written.</param>
     /// <param name="ct">Task cancellation token.</param>
     member _.BatchPutItemsAsync(items: seq<'TRecord>, ?ct: CancellationToken) : Task<'TRecord[]> = task {
-        use activity = Activity.startTableActivity tableName "BatchWriteItem"
         let mkWriteRequest (item: 'TRecord) =
             let attrValues = template.ToAttributeValues(item)
             let pr = PutRequest(attrValues)
@@ -571,12 +547,11 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
         if items.Length > 25 then
             invalidArg "items" "item length must be less than or equal to 25."
         let writeRequests = items |> Seq.map mkWriteRequest |> rlist
-        let pbr = BatchWriteItemRequest(ReturnConsumedCapacity = returnConsumedCapacity, RequestItems = Dictionary())
+        let pbr = BatchWriteItemRequest(ReturnConsumedCapacity = returnConsumedCapacity (), RequestItems = Dictionary())
         pbr.RequestItems[tableName] <- writeRequests
 
         let! response =
             client.BatchWriteItemAsync(pbr, defaultArg ct CancellationToken.None)
-            |> Task.addActivityException activity
 
         let unprocessed =
             [| if response.UnprocessedItems <> null then
@@ -609,9 +584,8 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             ?ct: CancellationToken
         ) : Task<'TRecord> =
         task {
-            use activity = Activity.startTableActivity tableName "UpdateItem"
             let kav = template.ToAttributeValues(key)
-            let request = UpdateItemRequest(Key = kav, TableName = tableName, ReturnConsumedCapacity = returnConsumedCapacity)
+            let request = UpdateItemRequest(Key = kav, TableName = tableName, ReturnConsumedCapacity = returnConsumedCapacity ())
             request.ReturnValues <-
                 if defaultArg returnLatest true then
                     ReturnValue.ALL_NEW
@@ -631,7 +605,6 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             request.ExpressionAttributeValues <- writer.Values
             let! response =
                 client.UpdateItemAsync(request, defaultArg ct CancellationToken.None)
-                |> Task.addActivityException activity
 
             if response.ConsumedCapacity <> null then
                 Meter.recordConsumedCapacity "UpdateItem" response.ConsumedCapacity
@@ -694,19 +667,13 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="ct">Task cancellation token.</param>
     /// <returns>True if item with given key exists, false otherwise.</returns>
     member _.ContainsKeyAsync(key: TableKey, ?ct: CancellationToken) : Task<bool> = task {
-        use activity =
-            Activity.startTableActivity tableName "GetItem"
-            |> Activity.addConsistentRead false
-            |> Activity.addProjection "#HKEY"
-
         let kav = template.ToAttributeValues(key)
         let request =
-            GetItemRequest(tableName, kav, ReturnConsumedCapacity = returnConsumedCapacity, ExpressionAttributeNames = Dictionary())
+            GetItemRequest(tableName, kav, ReturnConsumedCapacity = returnConsumedCapacity (), ExpressionAttributeNames = Dictionary())
         request.ExpressionAttributeNames.Add("#HKEY", template.PrimaryKey.HashKey.AttributeName)
         request.ProjectionExpression <- "#HKEY"
         let! response =
             client.GetItemAsync(request, defaultArg ct CancellationToken.None)
-            |> Task.addActivityException activity
 
         if response.ConsumedCapacity <> null then
             Meter.recordConsumedCapacity "GetItem" response.ConsumedCapacity
@@ -808,9 +775,8 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="precondition">Specifies a precondition expression that existing item should satisfy. Use <c>Precondition.CheckFailed</c> to identify Precondition Check failures.</param>
     /// <param name="ct">Task cancellation token.</param>
     member _.DeleteItemAsync(key: TableKey, ?precondition: ConditionExpression<'TRecord>, ?ct: CancellationToken) : Task<'TRecord option> = task {
-        use activity = Activity.startTableActivity tableName "DeleteItem"
         let kav = template.ToAttributeValues key
-        let request = DeleteItemRequest(tableName, kav, ReturnValues = ReturnValue.ALL_OLD, ReturnConsumedCapacity = returnConsumedCapacity)
+        let request = DeleteItemRequest(tableName, kav, ReturnValues = ReturnValue.ALL_OLD, ReturnConsumedCapacity = returnConsumedCapacity ())
         match precondition with
         | Some pc ->
             let writer = AttributeWriter()
@@ -823,7 +789,6 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
 
         let! response =
             client.DeleteItemAsync(request, defaultArg ct CancellationToken.None)
-            |> Task.addActivityException activity
         if response.ConsumedCapacity <> null then
             Meter.recordConsumedCapacity "DeleteItem" response.ConsumedCapacity
 
@@ -849,7 +814,6 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="keys">Keys of items to be deleted.</param>
     /// <param name="ct">Task cancellation token.</param>
     member _.BatchDeleteItemsAsync(keys: seq<TableKey>, ?ct: CancellationToken) = task {
-        use activity = Activity.startTableActivity tableName "BatchWriteItem"
         let mkDeleteRequest (key: TableKey) =
             let kav = template.ToAttributeValues(key)
             let pr = DeleteRequest(kav)
@@ -858,13 +822,12 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
         let keys = Seq.toArray keys
         if keys.Length > 25 then
             invalidArg "items" "key length must be less than or equal to 25."
-        let request = BatchWriteItemRequest(ReturnConsumedCapacity = returnConsumedCapacity, RequestItems = Dictionary())
+        let request = BatchWriteItemRequest(ReturnConsumedCapacity = returnConsumedCapacity (), RequestItems = Dictionary())
         let deleteRequests = keys |> Seq.map mkDeleteRequest |> rlist
         request.RequestItems[tableName] <- deleteRequests
 
         let! response =
             client.BatchWriteItemAsync(request, defaultArg ct CancellationToken.None)
-            |> Task.addActivityException activity
         let unprocessed =
             [| if response.UnprocessedItems <> null then
                    match response.UnprocessedItems.TryGetValue tableName with
@@ -1445,8 +1408,8 @@ and Transaction(client: IAmazonDynamoDB) =
     let transactionItems = ResizeArray<TransactWriteItem>()
 
 
-    let returnConsumedCapacity =
-        if Activity.hasListeners () then
+    let returnConsumedCapacity () =
+        if Meter.isEnabled () then
             ReturnConsumedCapacity.TOTAL
         else
             ReturnConsumedCapacity.NONE
@@ -1542,13 +1505,11 @@ and Transaction(client: IAmazonDynamoDB) =
         if transactionItems.Count = 0 || transactionItems.Count > 100 then
             raise
             <| System.ArgumentOutOfRangeException(nameof transactionItems, "must be between 1 and 100 items.")
-        use activity = Activity.startMultipleTableActivity (transactionItems |> Seq.map tableNameForItem) "TransactWriteItems"
-        let req = TransactWriteItemsRequest(ReturnConsumedCapacity = returnConsumedCapacity, TransactItems = transactionItems)
+        let req = TransactWriteItemsRequest(ReturnConsumedCapacity = returnConsumedCapacity (), TransactItems = transactionItems)
         clientRequestToken |> Option.iter (fun x -> req.ClientRequestToken <- x)
 
         let! response =
             client.TransactWriteItemsAsync(req, defaultArg ct CancellationToken.None)
-            |> Task.addActivityException activity
 
         if response.ConsumedCapacity <> null then
             response.ConsumedCapacity |> Seq.iter (fun c -> Meter.recordConsumedCapacity "TransactWriteItems" c)

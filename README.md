@@ -295,18 +295,30 @@ on individual operations.
 
 ## Observability
 
-DynamoDB request spans are exposed via `System.Diagnostics.Activity`s, which allows them to be exported to your observability platform.
+Tracing is provided by the AWS SDK's own OpenTelemetry instrumentation (`OpenTelemetry.Instrumentation.AWS`). The SDK doesn’t provide consumed capacity metrics, so these are published by this library as a custom histogram `aws.dynamodb.consumed_capacity`.
 
-For example, OpenTelemetry can be configured with something like:
+The histogram is tagged with:
+
+- `db.collection.name`: the table
+- `db.operation.name`: the DynamoDB operation (eg `GetItem`)
+- `aws.dynamodb.capacity_type`: `read` or `write`
+
+Bucket boundaries default to powers of 2 from 0.5 to 1024 capacity units, which can be overridden with an OpenTelemetry view.
+
+OpenTelemetry can be configured using:
 
 ```fsharp
 services
     .AddOpenTelemetry()
+    .WithMetrics(fun metrics ->
+        metrics
+            .AddMeter("FSharp.AWS.DynamoDB") // For the consumed_capacity histoigram
+            .AddOtlpExporter(fun options -> options.Endpoint <- Uri "http://your-otlp-endpoint:4317")
+        |> ignore)
     .WithTracing(fun tracing ->
         tracing
-            .AddSource("FSharp.AWS.DynamoDB")
+            .AddAWSInstrumentation() // Adds spans for each DynamoDB call
             .AddOtlpExporter(fun options -> options.Endpoint <- Uri "http://your-otlp-endpoint:4317")
-            .AddConsoleExporter()
         |> ignore)
 |> ignore
 ```
