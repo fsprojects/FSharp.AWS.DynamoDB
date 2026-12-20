@@ -5,6 +5,7 @@ open System.Threading.Tasks
 
 open Swensen.Unquote
 open Xunit
+open FSharp.Control
 
 open FSharp.AWS.DynamoDB
 open FSharp.AWS.DynamoDB.Scripting
@@ -460,7 +461,7 @@ type ``Conditional Expression Tests``(fixture: TableFixture) =
             |> Task.WhenAll
 
 
-        let! results = table.QueryAsync(<@ fun r -> r.HashKey = hKey && BETWEEN r.RangeKey 50L 149L @>)
+        let! results = table.QueryAsync(<@ fun r -> r.HashKey = hKey && BETWEEN r.RangeKey 50L 149L @>) |> TaskSeq.toArrayAsync
         test <@ 100 = results.Length @>
     }
 
@@ -475,7 +476,7 @@ type ``Conditional Expression Tests``(fixture: TableFixture) =
             |> Task.WhenAll
 
         let! results =
-            table.QueryAsync(<@ fun r -> r.HashKey = hKey && BETWEEN r.RangeKey 50L 149L @>, filterCondition = <@ fun r -> r.Bool = true @>)
+            table.QueryAsync(<@ fun r -> r.HashKey = hKey && BETWEEN r.RangeKey 50L 149L @>, filterCondition = <@ fun r -> r.Bool = true @>) |> TaskSeq.toArrayAsync
 
         test <@ 50 = results.Length @>
     }
@@ -529,7 +530,7 @@ type ``Conditional Expression Tests``(fixture: TableFixture) =
             |> Seq.map table.BatchPutItemsAsync
             |> Task.WhenAll
 
-        let! results = table.ScanAsync(<@ fun r -> r.HashKey = hKey && r.RangeKey <= 100L && r.Bool = true @>)
+        let! results = table.ScanAsync(<@ fun r -> r.HashKey = hKey && r.RangeKey <= 100L && r.Bool = true @>) |> TaskSeq.toArrayAsync
         test <@ 50 = results.Length @>
     }
 
@@ -566,7 +567,7 @@ type ``Conditional Expression Tests``(fixture: TableFixture) =
             |> Seq.map table.BatchPutItemsAsync
             |> Task.WhenAll
 
-        let! result = table.QueryAsync <@ fun r -> r.GSIH = hKey && BETWEEN r.GSIR 101 200 @>
+        let! result = table.QueryAsync <@ fun r -> r.GSIH = hKey && BETWEEN r.GSIR 101 200 @> |> TaskSeq.toArrayAsync
         test <@ 100 = result.Length @>
     }
 
@@ -580,7 +581,7 @@ type ``Conditional Expression Tests``(fixture: TableFixture) =
             |> Seq.map table.BatchPutItemsAsync
             |> Task.WhenAll
 
-        let! result = table.QueryAsync <@ fun r -> r.HashKey = hKey && BETWEEN r.LSI 101L 200L @>
+        let! result = table.QueryAsync <@ fun r -> r.HashKey = hKey && BETWEEN r.LSI 101L 200L @> |> TaskSeq.toArrayAsync
         test <@ 100 = result.Length @>
     }
 

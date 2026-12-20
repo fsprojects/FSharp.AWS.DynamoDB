@@ -12,6 +12,7 @@
     <Compile Include="MultipleKeyAttributeTests.fs" />
     <Compile Include="SparseGSITests.fs" />
     <Compile Include="PaginationTests.fs" />
+    <Compile Include="StreamingTests.fs" />
     <Compile Include="DiagnosticsTests.fs" />
     <Compile Include="DynamoUtilsTests.fs" />
   </ItemGroup>
@@ -22,5 +23,6 @@
     <PackageReference Include="xunit.v3" />
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="FsCheck" />
+    <PackageReference Include="FSharp.Control.TaskSeq" />
   </ItemGroup>
 </Project>

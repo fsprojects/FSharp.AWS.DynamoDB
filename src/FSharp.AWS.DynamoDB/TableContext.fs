@@ -218,6 +218,73 @@ type private LimitType =
     static member AllOrCount(l: int option) = l |> Option.map Count |> Option.defaultValue All
     static member DefaultOrCount(l: int option) = l |> Option.map Count |> Option.defaultValue Default
 
+/// Opaque encoding of DynamoDB's LastEvaluatedKey
+module internal ContinuationToken =
+    open System
+    open System.IO
+
+    // Token encoding version, bump if the encoding changes
+    [<Literal>]
+    let private Version = "1."
+
+    let private keyAttributeNames (schemas: TableKeySchema list) =
+        schemas
+        |> List.collect (fun s -> s.HashKey.AttributeName :: (s.RangeKey |> Option.map _.AttributeName |> Option.toList))
+        |> set
+
+    let encode (key: Dictionary<string, AttributeValue>) : string =
+        use ms = new MemoryStream()
+        use w = new BinaryWriter(ms)
+        w.Write key.Count
+        for KeyValue(name, av) in key |> Seq.sortBy _.Key do
+            w.Write name
+            // Key attributes can only be strings, numbers or binary
+            if av.S <> null then
+                w.Write 'S'B
+                w.Write av.S
+            elif av.N <> null then
+                w.Write 'N'B
+                w.Write av.N
+            elif av.B <> null then
+                let bytes = av.B.ToArray()
+                w.Write 'B'B
+                w.Write bytes.Length
+                w.Write bytes
+            else
+                invalidOp $"Unsupported type for key attribute '{name}'."
+        w.Flush()
+        let base64Url = Convert.ToBase64String(ms.ToArray()).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        Version + base64Url
+
+    let private tryRead (payload: string) =
+        try
+            let base64 = payload.Replace('-', '+').Replace('_', '/')
+            let padded = base64 + String('=', (4 - base64.Length % 4) % 4)
+            use r = new BinaryReader(new MemoryStream(Convert.FromBase64String padded))
+            let key = Dictionary<string, AttributeValue>()
+            for _ in 1 .. r.ReadInt32() do
+                let name = r.ReadString()
+                key[name] <-
+                    match r.ReadByte() with
+                    | 'S'B -> AttributeValue(S = r.ReadString())
+                    | 'N'B -> AttributeValue(N = r.ReadString())
+                    | 'B'B -> AttributeValue(B = new MemoryStream(r.ReadBytes(r.ReadInt32())))
+                    | _ -> failwith "unknown attribute type"
+            if r.BaseStream.Position = r.BaseStream.Length then Some key else None
+        with _ ->
+            None
+
+    /// Decodes a token, checking it holds exactly the key attributes of the table and index being read
+    let decode (expectedSchemas: TableKeySchema list) (token: string) : Dictionary<string, AttributeValue> =
+        let decoded =
+            if token <> null && token.StartsWith Version then
+                tryRead (token.Substring Version.Length)
+            else
+                None
+        match decoded with
+        | Some key when set key.Keys = keyAttributeNames expectedSchemas -> key
+        | _ -> invalidArg "continuationToken" "Continuation token is invalid, or is from a different table, index or library version."
+
 /// Helpers for identifying Failed Precondition check outcomes emanating from <c>PutItem</c>, <c>UpdateItem</c> or <c>DeleteItem</c>
 module Precondition =
     /// <summary>Exception filter to identify whether an individual (non-transactional) <c>PutItem</c>, <c>UpdateItem</c> or <c>DeleteItem</c> call's <c>precondition</c> check failing.</summary>
@@ -295,17 +362,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
                     response.Responses[tableName]
         }
 
-    let queryPaginatedAsync
-        (keyCondition: ConditionalExpr.ConditionalExpression)
-        (filterCondition: ConditionalExpr.ConditionalExpression option)
-        (projectionExpr: ProjectionExpr.ProjectionExpr option)
-        (limit: LimitType)
-        (exclusiveStartKey: IndexKey option)
-        (consistentRead: bool option)
-        (scanIndexForward: bool option)
-        (ct: CancellationToken)
-        =
-
+    let validateKeyCondition (keyCondition: ConditionalExpr.ConditionalExpression) =
         if not keyCondition.IsKeyConditionCompatible then
             invalidArg
                 "keyCondition"
@@ -318,10 +375,30 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
 * Must not contain nested operands.
 """
 
-        let downloaded = ResizeArray<_>()
-        let mutable lastEvaluatedKey: Dictionary<string, AttributeValue> option = None
+    // DynamoDB rejects a Limit below 1, so fail at the call rather than with a service validation error
+    let validateLimit (limit: int option) =
+        match limit with
+        | Some l when l < 1 -> raise <| System.ArgumentOutOfRangeException("limit", l, "limit must be at least 1.")
+        | _ -> ()
 
-        let rec aux last = task {
+    let continuationKey (lastEvaluatedKey: Dictionary<string, AttributeValue>) =
+        if lastEvaluatedKey <> null && lastEvaluatedKey.Count > 0 then
+            Some lastEvaluatedKey
+        else
+            None
+
+    /// Executes a single Query request, returning its items and the key to continue from
+    let queryPage
+        (keyCondition: ConditionalExpr.ConditionalExpression)
+        (filterCondition: ConditionalExpr.ConditionalExpression option)
+        (projectionExpr: ProjectionExpr.ProjectionExpr option)
+        (consistentRead: bool option)
+        (scanIndexForward: bool option)
+        (exclusiveStartKey: Dictionary<string, AttributeValue> option)
+        (limit: int option)
+        (ct: CancellationToken)
+        =
+        task {
             let request = QueryRequest(tableName, ReturnConsumedCapacity = returnConsumedCapacity ())
             keyCondition.IndexName |> Option.iter (fun name -> request.IndexName <- name)
             let writer = AttributeWriter()
@@ -333,13 +410,12 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
 
             match projectionExpr with
             | None -> ()
-            | Some pe ->
-                request.ProjectionExpression <- pe.Write writer
+            | Some pe -> request.ProjectionExpression <- pe.Write writer
 
-            limit.GetCount() |> Option.iter (fun l -> request.Limit <- l - downloaded.Count)
+            limit |> Option.iter (fun l -> request.Limit <- l)
             consistentRead |> Option.iter (fun cr -> request.ConsistentRead <- cr)
             scanIndexForward |> Option.iter (fun sif -> request.ScanIndexForward <- sif)
-            last |> Option.iter (fun l -> request.ExclusiveStartKey <- l)
+            exclusiveStartKey |> Option.iter (fun k -> request.ExclusiveStartKey <- k)
 
             request.ExpressionAttributeNames <- writer.Names
             request.ExpressionAttributeValues <- writer.Values
@@ -349,81 +425,34 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             if response.ConsumedCapacity <> null then
                 Meter.recordConsumedCapacity "Query" response.ConsumedCapacity
 
-            if response.Items <> null then
-                downloaded.AddRange response.Items
-
-            if response.LastEvaluatedKey <> null && response.LastEvaluatedKey.Count > 0 then
-                lastEvaluatedKey <- Some response.LastEvaluatedKey
-                if limit.IsDownloadIncomplete downloaded.Count then
-                    do! aux lastEvaluatedKey
-            else
-                lastEvaluatedKey <- None
+            let items = if response.Items <> null then response.Items.ToArray() else [||]
+            return items, continuationKey response.LastEvaluatedKey
         }
 
-        task {
-            do!
-                aux (
-                    exclusiveStartKey
-                    |> Option.map (fun k -> template.ToAttributeValues(k, keyCondition.KeyCondition.Value))
-                )
-
-            return
-                downloaded,
-                lastEvaluatedKey
-                |> Option.map (fun av -> template.ExtractIndexKey(keyCondition.KeyCondition.Value, av))
-        }
-
-    let queryAsync
-        (keyCondition: ConditionalExpr.ConditionalExpression)
+    /// Executes a single Scan request, returning its items and the key to continue from
+    let scanPage
         (filterCondition: ConditionalExpr.ConditionalExpression option)
         (projectionExpr: ProjectionExpr.ProjectionExpr option)
+        (consistentRead: bool option)
+        (exclusiveStartKey: Dictionary<string, AttributeValue> option)
         (limit: int option)
-        (consistentRead: bool option)
-        (scanIndexForward: bool option)
         (ct: CancellationToken)
         =
         task {
-
-            let! downloaded, _ =
-                queryPaginatedAsync
-                    keyCondition
-                    filterCondition
-                    projectionExpr
-                    (LimitType.AllOrCount limit)
-                    None
-                    consistentRead
-                    scanIndexForward
-                    ct
-
-            return downloaded
-        }
-
-    let scanPaginatedAsync
-        (filterCondition: ConditionalExpr.ConditionalExpression option)
-        (projectionExpr: ProjectionExpr.ProjectionExpr option)
-        (limit: LimitType)
-        (exclusiveStartKey: TableKey option)
-        (consistentRead: bool option)
-        (ct: CancellationToken)
-        =
-        let downloaded = ResizeArray<_>()
-        let mutable lastEvaluatedKey: Dictionary<string, AttributeValue> option = None
-
-        let rec aux last = task {
             let request = ScanRequest(tableName, ReturnConsumedCapacity = returnConsumedCapacity ())
             let writer = AttributeWriter()
+
             match filterCondition with
             | None -> ()
             | Some fc -> request.FilterExpression <- fc.Write writer
 
             match projectionExpr with
             | None -> ()
-            | Some pe ->
-                request.ProjectionExpression <- pe.Write writer
+            | Some pe -> request.ProjectionExpression <- pe.Write writer
 
-            limit.GetCount() |> Option.iter (fun l -> request.Limit <- l - downloaded.Count)
+            limit |> Option.iter (fun l -> request.Limit <- l)
             consistentRead |> Option.iter (fun cr -> request.ConsistentRead <- cr)
-            last |> Option.iter (fun l -> request.ExclusiveStartKey <- l)
+            exclusiveStartKey |> Option.iter (fun k -> request.ExclusiveStartKey <- k)
 
             request.ExpressionAttributeNames <- writer.Names
             request.ExpressionAttributeValues <- writer.Values
@@ -433,34 +462,89 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             if response.ConsumedCapacity <> null then
                 Meter.recordConsumedCapacity "Scan" response.ConsumedCapacity
 
-            if response.Items <> null then
-                downloaded.AddRange response.Items
-
-            if response.LastEvaluatedKey <> null && response.LastEvaluatedKey.Count > 0 then
-                lastEvaluatedKey <- Some response.LastEvaluatedKey
-                if limit.IsDownloadIncomplete downloaded.Count then
-                    do! aux lastEvaluatedKey
-            else
-                lastEvaluatedKey <- None
+            let items = if response.Items <> null then response.Items.ToArray() else [||]
+            return items, continuationKey response.LastEvaluatedKey
         }
 
+    /// Follows pages until the limit is satisfied, returning the items and the key to continue from
+    let downloadPages fetchPage (limit: LimitType) (exclusiveStartKey: Dictionary<string, AttributeValue> option) (ct: CancellationToken) =
+        let downloaded = ResizeArray<_>()
+        let rec aux start = task {
+            let! items, next = fetchPage start (limit.GetCount() |> Option.map (fun l -> l - downloaded.Count)) ct
+            downloaded.AddRange items
+            match next with
+            | Some _ when limit.IsDownloadIncomplete downloaded.Count -> return! aux next
+            | _ -> return downloaded, next
+        }
+        aux exclusiveStartKey
+
+    let queryPaginatedAsync
+        (keyCondition: ConditionalExpr.ConditionalExpression)
+        (filterCondition: ConditionalExpr.ConditionalExpression option)
+        (projectionExpr: ProjectionExpr.ProjectionExpr option)
+        (limit: LimitType)
+        (continuationToken: string option)
+        (consistentRead: bool option)
+        (scanIndexForward: bool option)
+        (ct: CancellationToken)
+        =
+        validateKeyCondition keyCondition
+        validateLimit (limit.GetCount())
+        let fetchPage = queryPage keyCondition filterCondition projectionExpr consistentRead scanIndexForward
+        let start = continuationToken |> Option.map (ContinuationToken.decode [ template.PrimaryKey; keyCondition.KeyCondition.Value ])
         task {
-            do! aux (exclusiveStartKey |> Option.map template.ToAttributeValues)
-
-            return downloaded, lastEvaluatedKey |> Option.map template.ExtractKey
+            let! downloaded, next = downloadPages fetchPage limit start ct
+            return downloaded, next |> Option.map ContinuationToken.encode
         }
 
-    let scanAsync
+    let scanPaginatedAsync
+        (filterCondition: ConditionalExpr.ConditionalExpression option)
+        (projectionExpr: ProjectionExpr.ProjectionExpr option)
+        (limit: LimitType)
+        (continuationToken: string option)
+        (consistentRead: bool option)
+        (ct: CancellationToken)
+        =
+        validateLimit (limit.GetCount())
+        let fetchPage = scanPage filterCondition projectionExpr consistentRead
+        let start = continuationToken |> Option.map (ContinuationToken.decode [ template.PrimaryKey ])
+        task {
+            let! downloaded, next = downloadPages fetchPage limit start ct
+            return downloaded, next |> Option.map ContinuationToken.encode
+        }
+
+    let queryStream
+        (keyCondition: ConditionalExpr.ConditionalExpression)
         (filterCondition: ConditionalExpr.ConditionalExpression option)
         (projectionExpr: ProjectionExpr.ProjectionExpr option)
         (limit: int option)
         (consistentRead: bool option)
+        (scanIndexForward: bool option)
+        (unpickle: Dictionary<string, AttributeValue> -> 'T)
         (ct: CancellationToken)
-        =
-        task {
-            let! downloaded, _ = scanPaginatedAsync filterCondition projectionExpr (LimitType.AllOrCount limit) None consistentRead ct
-            return downloaded
-        }
+        : IAsyncEnumerable<'T> =
+        validateKeyCondition keyCondition
+        validateLimit limit
+        let fetchPage = queryPage keyCondition filterCondition projectionExpr consistentRead scanIndexForward
+        AsyncEnumerable.ofPages limit ct (fun start remaining ct -> task {
+            let! items, next = fetchPage start remaining ct
+            return Array.map unpickle items, next
+        })
+
+    let scanStream
+        (filterCondition: ConditionalExpr.ConditionalExpression option)
+        (projectionExpr: ProjectionExpr.ProjectionExpr option)
+        (limit: int option)
+        (consistentRead: bool option)
+        (unpickle: Dictionary<string, AttributeValue> -> 'T)
+        (ct: CancellationToken)
+        : IAsyncEnumerable<'T> =
+        validateLimit limit
+        let fetchPage = scanPage filterCondition projectionExpr consistentRead
+        AsyncEnumerable.ofPages limit ct (fun start remaining ct -> task {
+            let! items, next = fetchPage start remaining ct
+            return Array.map unpickle items, next
+        })
 
     /// DynamoDB client instance used for the table operations
     member _.Client = client
@@ -844,14 +928,15 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     }
 
     /// <summary>
-    ///     Asynchronously queries table with given condition expressions.
+    ///     Lazily queries the table with given condition expressions, returning matching items as an asynchronous stream.
+    ///     Pages are requested as the stream is enumerated; each enumeration re-runs the query.
     /// </summary>
     /// <param name="keyCondition">Key condition expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
-    /// <param name="limit">Maximum number of items to evaluate.</param>
+    /// <param name="limit">Maximum number of items to return.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
-    /// <param name="ct">Task cancellation token.</param>
+    /// <param name="ct">Cancellation token; a token supplied when enumerating (eg via <c>WithCancellation</c>) is also honoured.</param>
     member _.QueryAsync
         (
             keyCondition: ConditionExpression<'TRecord>,
@@ -860,31 +945,28 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             ?consistentRead: bool,
             ?scanIndexForward: bool,
             ?ct: CancellationToken
-        ) : Task<'TRecord[]> =
-        task {
-
-            let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
-            let! downloaded =
-                queryAsync
-                    keyCondition.Conditional
-                    filterCondition
-                    None
-                    limit
-                    consistentRead
-                    scanIndexForward
-                    (defaultArg ct CancellationToken.None)
-            return downloaded |> Seq.map template.OfAttributeValues |> Seq.toArray
-        }
+        ) : IAsyncEnumerable<'TRecord> =
+        let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
+        queryStream
+            keyCondition.Conditional
+            filterCondition
+            None
+            limit
+            consistentRead
+            scanIndexForward
+            template.OfAttributeValues
+            (defaultArg ct CancellationToken.None)
 
     /// <summary>
-    ///     Asynchronously queries table with given condition expressions.
+    ///     Lazily queries the table with given condition expressions, returning matching items as an asynchronous stream.
+    ///     Pages are requested as the stream is enumerated; each enumeration re-runs the query.
     /// </summary>
     /// <param name="keyCondition">Key condition expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
-    /// <param name="limit">Maximum number of items to evaluate.</param>
+    /// <param name="limit">Maximum number of items to return.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
-    /// <param name="ct">Task cancellation token.</param>
+    /// <param name="ct">Cancellation token; a token supplied when enumerating (eg via <c>WithCancellation</c>) is also honoured.</param>
     member t.QueryAsync
         (
             keyCondition: Expr<'TRecord -> bool>,
@@ -893,7 +975,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             ?consistentRead: bool,
             ?scanIndexForward: bool,
             ?ct: CancellationToken
-        ) : Task<'TRecord[]> =
+        ) : IAsyncEnumerable<'TRecord> =
 
         let kc = template.PrecomputeConditionalExpr keyCondition
         let fc = filterCondition |> Option.map template.PrecomputeConditionalExpr
@@ -908,17 +990,18 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
 
 
     /// <summary>
-    ///     Asynchronously queries table with given condition expressions.
+    ///     Lazily queries the table with given condition expressions, returning matching items as an asynchronous stream.
+    ///     Pages are requested as the stream is enumerated; each enumeration re-runs the query.
     ///     Uses supplied projection expression to narrow downloaded attributes.
     ///     Projection type must be a tuple of zero or more non-conflicting properties.
     /// </summary>
     /// <param name="keyCondition">Key condition expression.</param>
     /// <param name="projection">Projection expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
-    /// <param name="limit">Maximum number of items to evaluate.</param>
+    /// <param name="limit">Maximum number of items to return.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
-    /// <param name="ct">Task cancellation token.</param>
+    /// <param name="ct">Cancellation token; a token supplied when enumerating (eg via <c>WithCancellation</c>) is also honoured.</param>
     member _.QueryProjectedAsync<'TProjection>
         (
             keyCondition: ConditionExpression<'TRecord>,
@@ -928,34 +1011,31 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             ?consistentRead: bool,
             ?scanIndexForward: bool,
             ?ct: CancellationToken
-        ) : Task<'TProjection[]> =
-        task {
-
-            let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
-            let! downloaded =
-                queryAsync
-                    keyCondition.Conditional
-                    filterCondition
-                    (Some projection.ProjectionExpr)
-                    limit
-                    consistentRead
-                    scanIndexForward
-                    (defaultArg ct CancellationToken.None)
-            return downloaded |> Seq.map projection.UnPickle |> Seq.toArray
-        }
+        ) : IAsyncEnumerable<'TProjection> =
+        let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
+        queryStream
+            keyCondition.Conditional
+            filterCondition
+            (Some projection.ProjectionExpr)
+            limit
+            consistentRead
+            scanIndexForward
+            projection.UnPickle
+            (defaultArg ct CancellationToken.None)
 
     /// <summary>
-    ///     Asynchronously queries table with given condition expressions.
+    ///     Lazily queries the table with given condition expressions, returning matching items as an asynchronous stream.
+    ///     Pages are requested as the stream is enumerated; each enumeration re-runs the query.
     ///     Uses supplied projection expression to narrow downloaded attributes.
     ///     Projection type must be a tuple of zero or more non-conflicting properties.
     /// </summary>
     /// <param name="keyCondition">Key condition expression.</param>
     /// <param name="projection">Projection expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
-    /// <param name="limit">Maximum number of items to evaluate.</param>
+    /// <param name="limit">Maximum number of items to return.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
-    /// <param name="ct">Task cancellation token.</param>
+    /// <param name="ct">Cancellation token; a token supplied when enumerating (eg via <c>WithCancellation</c>) is also honoured.</param>
     member t.QueryProjectedAsync<'TProjection>
         (
             keyCondition: Expr<'TRecord -> bool>,
@@ -965,7 +1045,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             ?consistentRead: bool,
             ?scanIndexForward: bool,
             ?ct: CancellationToken
-        ) : Task<'TProjection[]> =
+        ) : IAsyncEnumerable<'TProjection> =
 
         let filterCondition = filterCondition |> Option.map template.PrecomputeConditionalExpr
         t.QueryProjectedAsync(
@@ -985,7 +1065,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="keyCondition">Key condition expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
     /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-    /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+    /// <param name="continuationToken">ContinuationToken from the previous page.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
     /// <param name="ct">Task cancellation token.</param>
@@ -994,27 +1074,27 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             keyCondition: ConditionExpression<'TRecord>,
             ?filterCondition: ConditionExpression<'TRecord>,
             ?limit: int,
-            ?exclusiveStartKey: IndexKey,
+            ?continuationToken: string,
             ?consistentRead: bool,
             ?scanIndexForward: bool,
             ?ct: CancellationToken
-        ) : Task<PaginatedResult<'TRecord, IndexKey>> =
+        ) : Task<PaginatedResult<'TRecord>> =
         task {
 
             let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
-            let! downloaded, lastEvaluatedKey =
+            let! downloaded, continuationToken =
                 queryPaginatedAsync
                     keyCondition.Conditional
                     filterCondition
                     None
                     (LimitType.DefaultOrCount limit)
-                    exclusiveStartKey
+                    continuationToken
                     consistentRead
                     scanIndexForward
                     (defaultArg ct CancellationToken.None)
             return
                 { Records = downloaded |> Seq.map template.OfAttributeValues |> Seq.toArray
-                  LastEvaluatedKey = lastEvaluatedKey }
+                  ContinuationToken = continuationToken }
         }
 
     /// <summary>
@@ -1023,7 +1103,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="keyCondition">Key condition expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
     /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-    /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+    /// <param name="continuationToken">ContinuationToken from the previous page.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
     /// <param name="ct">Task cancellation token.</param>
@@ -1032,18 +1112,18 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             keyCondition: Expr<'TRecord -> bool>,
             ?filterCondition: Expr<'TRecord -> bool>,
             ?limit: int,
-            ?exclusiveStartKey: IndexKey,
+            ?continuationToken: string,
             ?consistentRead: bool,
             ?scanIndexForward: bool,
             ?ct: CancellationToken
-        ) : Task<PaginatedResult<'TRecord, IndexKey>> =
+        ) : Task<PaginatedResult<'TRecord>> =
         let kc = template.PrecomputeConditionalExpr keyCondition
         let fc = filterCondition |> Option.map template.PrecomputeConditionalExpr
         t.QueryPaginatedAsync(
             kc,
             ?filterCondition = fc,
             ?limit = limit,
-            ?exclusiveStartKey = exclusiveStartKey,
+            ?continuationToken = continuationToken,
             ?consistentRead = consistentRead,
             ?scanIndexForward = scanIndexForward,
             ?ct = ct
@@ -1059,7 +1139,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="projection">Projection expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
     /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-    /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+    /// <param name="continuationToken">ContinuationToken from the previous page.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
     /// <param name="ct">Task cancellation token.</param>
@@ -1069,27 +1149,27 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             projection: ProjectionExpression<'TRecord, 'TProjection>,
             ?filterCondition: ConditionExpression<'TRecord>,
             ?limit: int,
-            ?exclusiveStartKey: IndexKey,
+            ?continuationToken: string,
             ?consistentRead: bool,
             ?scanIndexForward: bool,
             ?ct: CancellationToken
-        ) : Task<PaginatedResult<'TProjection, IndexKey>> =
+        ) : Task<PaginatedResult<'TProjection>> =
         task {
 
             let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
-            let! downloaded, lastEvaluatedKey =
+            let! downloaded, continuationToken =
                 queryPaginatedAsync
                     keyCondition.Conditional
                     filterCondition
                     (Some projection.ProjectionExpr)
                     (LimitType.DefaultOrCount limit)
-                    exclusiveStartKey
+                    continuationToken
                     consistentRead
                     scanIndexForward
                     (defaultArg ct CancellationToken.None)
             return
                 { Records = downloaded |> Seq.map projection.UnPickle |> Seq.toArray
-                  LastEvaluatedKey = lastEvaluatedKey }
+                  ContinuationToken = continuationToken }
         }
     /// <summary>
     ///     Asynchronously queries table with given condition expressions.
@@ -1100,7 +1180,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="projection">Projection expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
     /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-    /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+    /// <param name="continuationToken">ContinuationToken from the previous page.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
     /// <param name="ct">Task cancellation token.</param>
@@ -1110,18 +1190,18 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             projection: Expr<'TRecord -> 'TProjection>,
             ?filterCondition: Expr<'TRecord -> bool>,
             ?limit: int,
-            ?exclusiveStartKey: IndexKey,
+            ?continuationToken: string,
             ?consistentRead: bool,
             ?scanIndexForward: bool,
             ?ct: CancellationToken
-        ) : Task<PaginatedResult<'TProjection, IndexKey>> =
+        ) : Task<PaginatedResult<'TProjection>> =
         let filterCondition = filterCondition |> Option.map template.PrecomputeConditionalExpr
         t.QueryProjectedPaginatedAsync(
             template.PrecomputeConditionalExpr keyCondition,
             template.PrecomputeProjectionExpr projection,
             ?filterCondition = filterCondition,
             ?limit = limit,
-            ?exclusiveStartKey = exclusiveStartKey,
+            ?continuationToken = continuationToken,
             ?consistentRead = consistentRead,
             ?scanIndexForward = scanIndexForward,
             ?ct = ct
@@ -1129,53 +1209,53 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
 
 
     /// <summary>
-    ///     Asynchronously scans table with given condition expressions.
+    ///     Lazily scans the table with given condition expressions, returning matching items as an asynchronous stream.
+    ///     Pages are requested as the stream is enumerated; each enumeration re-runs the scan.
     /// </summary>
     /// <param name="filterCondition">Filter condition expression.</param>
-    /// <param name="limit">Maximum number of items to evaluate.</param>
+    /// <param name="limit">Maximum number of items to return.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
-    /// <param name="ct">Task cancellation token.</param>
+    /// <param name="ct">Cancellation token; a token supplied when enumerating (eg via <c>WithCancellation</c>) is also honoured.</param>
     member _.ScanAsync
         (
             ?filterCondition: ConditionExpression<'TRecord>,
             ?limit: int,
             ?consistentRead: bool,
             ?ct: CancellationToken
-        ) : Task<'TRecord[]> =
-        task {
-            let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
-            let! downloaded = scanAsync filterCondition None limit consistentRead (defaultArg ct CancellationToken.None)
-            return downloaded |> Seq.map template.OfAttributeValues |> Seq.toArray
-        }
+        ) : IAsyncEnumerable<'TRecord> =
+        let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
+        scanStream filterCondition None limit consistentRead template.OfAttributeValues (defaultArg ct CancellationToken.None)
 
     /// <summary>
-    ///     Asynchronously scans table with given condition expressions.
+    ///     Lazily scans the table with given condition expressions, returning matching items as an asynchronous stream.
+    ///     Pages are requested as the stream is enumerated; each enumeration re-runs the scan.
     /// </summary>
     /// <param name="filterCondition">Filter condition expression.</param>
-    /// <param name="limit">Maximum number of items to evaluate.</param>
+    /// <param name="limit">Maximum number of items to return.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
-    /// <param name="ct">Task cancellation token.</param>
+    /// <param name="ct">Cancellation token; a token supplied when enumerating (eg via <c>WithCancellation</c>) is also honoured.</param>
     member t.ScanAsync
         (
             filterCondition: Expr<'TRecord -> bool>,
             ?limit: int,
             ?consistentRead: bool,
             ?ct: CancellationToken
-        ) : Task<'TRecord[]> =
+        ) : IAsyncEnumerable<'TRecord> =
         let cond = template.PrecomputeConditionalExpr filterCondition
         t.ScanAsync(cond, ?limit = limit, ?consistentRead = consistentRead, ?ct = ct)
 
 
     /// <summary>
-    ///     Asynchronously scans table with given condition expressions.
+    ///     Lazily scans the table with given condition expressions, returning matching items as an asynchronous stream.
+    ///     Pages are requested as the stream is enumerated; each enumeration re-runs the scan.
     ///     Uses supplied projection expression to narrow downloaded attributes.
     ///     Projection type must be a tuple of zero or more non-conflicting properties.
     /// </summary>
     /// <param name="projection">Projection expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
-    /// <param name="limit">Maximum number of items to evaluate.</param>
+    /// <param name="limit">Maximum number of items to return.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
-    /// <param name="ct">Task cancellation token.</param>
+    /// <param name="ct">Cancellation token; a token supplied when enumerating (eg via <c>WithCancellation</c>) is also honoured.</param>
     member _.ScanProjectedAsync<'TProjection>
         (
             projection: ProjectionExpression<'TRecord, 'TProjection>,
@@ -1183,25 +1263,22 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             ?limit: int,
             ?consistentRead: bool,
             ?ct: CancellationToken
-        ) : Task<'TProjection[]> =
-        task {
-            let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
-            let! downloaded =
-                scanAsync filterCondition (Some projection.ProjectionExpr) limit consistentRead (defaultArg ct CancellationToken.None)
-            return downloaded |> Seq.map projection.UnPickle |> Seq.toArray
-        }
+        ) : IAsyncEnumerable<'TProjection> =
+        let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
+        scanStream filterCondition (Some projection.ProjectionExpr) limit consistentRead projection.UnPickle (defaultArg ct CancellationToken.None)
 
 
     /// <summary>
-    ///     Asynchronously scans table with given condition expressions.
+    ///     Lazily scans the table with given condition expressions, returning matching items as an asynchronous stream.
+    ///     Pages are requested as the stream is enumerated; each enumeration re-runs the scan.
     ///     Uses supplied projection expression to narrow downloaded attributes.
     ///     Projection type must be a tuple of zero or more non-conflicting properties.
     /// </summary>
     /// <param name="projection">Projection expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
-    /// <param name="limit">Maximum number of items to evaluate.</param>
+    /// <param name="limit">Maximum number of items to return.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
-    /// <param name="ct">Task cancellation token.</param>
+    /// <param name="ct">Cancellation token; a token supplied when enumerating (eg via <c>WithCancellation</c>) is also honoured.</param>
     member t.ScanProjectedAsync<'TProjection>
         (
             projection: Expr<'TRecord -> 'TProjection>,
@@ -1209,7 +1286,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             ?limit: int,
             ?consistentRead: bool,
             ?ct: CancellationToken
-        ) : Task<'TProjection[]> =
+        ) : IAsyncEnumerable<'TProjection> =
         let filterCondition = filterCondition |> Option.map template.PrecomputeConditionalExpr
         t.ScanProjectedAsync(
             template.PrecomputeProjectionExpr projection,
@@ -1225,30 +1302,30 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// </summary>
     /// <param name="filterCondition">Filter condition expression.</param>
     /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-    /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+    /// <param name="continuationToken">ContinuationToken from the previous page.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="ct">Task cancellation token.</param>
     member _.ScanPaginatedAsync
         (
             ?filterCondition: ConditionExpression<'TRecord>,
             ?limit: int,
-            ?exclusiveStartKey: TableKey,
+            ?continuationToken: string,
             ?consistentRead: bool,
             ?ct: CancellationToken
-        ) : Task<PaginatedResult<'TRecord, TableKey>> =
+        ) : Task<PaginatedResult<'TRecord>> =
         task {
             let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
-            let! downloaded, lastEvaluatedKey =
+            let! downloaded, continuationToken =
                 scanPaginatedAsync
                     filterCondition
                     None
                     (LimitType.DefaultOrCount limit)
-                    exclusiveStartKey
+                    continuationToken
                     consistentRead
                     (defaultArg ct CancellationToken.None)
             return
                 { Records = downloaded |> Seq.map template.OfAttributeValues |> Seq.toArray
-                  LastEvaluatedKey = lastEvaluatedKey }
+                  ContinuationToken = continuationToken }
         }
 
     /// <summary>
@@ -1256,19 +1333,19 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// </summary>
     /// <param name="filterCondition">Filter condition expression.</param>
     /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-    /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+    /// <param name="continuationToken">ContinuationToken from the previous page.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="ct">Task cancellation token.</param>
     member t.ScanPaginatedAsync
         (
             filterCondition: Expr<'TRecord -> bool>,
             ?limit: int,
-            ?exclusiveStartKey: TableKey,
+            ?continuationToken: string,
             ?consistentRead: bool,
             ?ct: CancellationToken
-        ) : Task<PaginatedResult<'TRecord, TableKey>> =
+        ) : Task<PaginatedResult<'TRecord>> =
         let cond = template.PrecomputeConditionalExpr filterCondition
-        t.ScanPaginatedAsync(cond, ?limit = limit, ?exclusiveStartKey = exclusiveStartKey, ?consistentRead = consistentRead, ?ct = ct)
+        t.ScanPaginatedAsync(cond, ?limit = limit, ?continuationToken = continuationToken, ?consistentRead = consistentRead, ?ct = ct)
 
     /// <summary>
     ///     Asynchronously scans table with given condition expressions.
@@ -1278,7 +1355,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="projection">Projection expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
     /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-    /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+    /// <param name="continuationToken">ContinuationToken from the previous page.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="ct">Task cancellation token.</param>
     member _.ScanProjectedPaginatedAsync<'TProjection>
@@ -1286,23 +1363,23 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             projection: ProjectionExpression<'TRecord, 'TProjection>,
             ?filterCondition: ConditionExpression<'TRecord>,
             ?limit: int,
-            ?exclusiveStartKey: TableKey,
+            ?continuationToken: string,
             ?consistentRead: bool,
             ?ct: CancellationToken
-        ) : Task<PaginatedResult<'TProjection, TableKey>> =
+        ) : Task<PaginatedResult<'TProjection>> =
         task {
             let filterCondition = filterCondition |> Option.map (fun fc -> fc.Conditional)
-            let! downloaded, lastEvaluatedKey =
+            let! downloaded, continuationToken =
                 scanPaginatedAsync
                     filterCondition
                     (Some projection.ProjectionExpr)
                     (LimitType.DefaultOrCount limit)
-                    exclusiveStartKey
+                    continuationToken
                     consistentRead
                     (defaultArg ct CancellationToken.None)
             return
                 { Records = downloaded |> Seq.map projection.UnPickle |> Seq.toArray
-                  LastEvaluatedKey = lastEvaluatedKey }
+                  ContinuationToken = continuationToken }
         }
     /// <summary>
     ///     Asynchronously scans table with given condition expressions.
@@ -1312,7 +1389,7 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     /// <param name="projection">Projection expression.</param>
     /// <param name="filterCondition">Filter condition expression.</param>
     /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-    /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+    /// <param name="continuationToken">ContinuationToken from the previous page.</param>
     /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
     /// <param name="ct">Task cancellation token.</param>
     member t.ScanProjectedPaginatedAsync<'TProjection>
@@ -1320,16 +1397,16 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
             projection: Expr<'TRecord -> 'TProjection>,
             ?filterCondition: Expr<'TRecord -> bool>,
             ?limit: int,
-            ?exclusiveStartKey: TableKey,
+            ?continuationToken: string,
             ?consistentRead: bool,
             ?ct: CancellationToken
-        ) : Task<PaginatedResult<'TProjection, TableKey>> =
+        ) : Task<PaginatedResult<'TProjection>> =
         let filterCondition = filterCondition |> Option.map template.PrecomputeConditionalExpr
         t.ScanProjectedPaginatedAsync(
             template.PrecomputeProjectionExpr projection,
             ?filterCondition = filterCondition,
             ?limit = limit,
-            ?exclusiveStartKey = exclusiveStartKey,
+            ?continuationToken = continuationToken,
             ?consistentRead = consistentRead,
             ?ct = ct
         )
@@ -1774,6 +1851,7 @@ module Scripting =
                 ?consistentRead = consistentRead,
                 ?scanIndexForward = scanIndexForward
             )
+            |> AsyncEnumerable.toArrayAsync
             |> Task.RunSynchronously
 
         /// <summary>
@@ -1799,6 +1877,7 @@ module Scripting =
                 ?consistentRead = consistentRead,
                 ?scanIndexForward = scanIndexForward
             )
+            |> AsyncEnumerable.toArrayAsync
             |> Task.RunSynchronously
 
 
@@ -1830,6 +1909,7 @@ module Scripting =
                 ?consistentRead = consistentRead,
                 ?scanIndexForward = scanIndexForward
             )
+            |> AsyncEnumerable.toArrayAsync
             |> Task.RunSynchronously
 
         /// <summary>
@@ -1860,6 +1940,7 @@ module Scripting =
                 ?consistentRead = consistentRead,
                 ?scanIndexForward = scanIndexForward
             )
+            |> AsyncEnumerable.toArrayAsync
             |> Task.RunSynchronously
 
 
@@ -1869,7 +1950,7 @@ module Scripting =
         /// <param name="keyCondition">Key condition expression.</param>
         /// <param name="filterCondition">Filter condition expression.</param>
         /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-        /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+        /// <param name="continuationToken">ContinuationToken from the previous page.</param>
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
         member t.QueryPaginated
@@ -1877,15 +1958,15 @@ module Scripting =
                 keyCondition: ConditionExpression<'TRecord>,
                 ?filterCondition: ConditionExpression<'TRecord>,
                 ?limit: int,
-                ?exclusiveStartKey: IndexKey,
+                ?continuationToken: string,
                 ?consistentRead: bool,
                 ?scanIndexForward: bool
-            ) : PaginatedResult<'TRecord, IndexKey> =
+            ) : PaginatedResult<'TRecord> =
             t.QueryPaginatedAsync(
                 keyCondition,
                 ?filterCondition = filterCondition,
                 ?limit = limit,
-                ?exclusiveStartKey = exclusiveStartKey,
+                ?continuationToken = continuationToken,
                 ?consistentRead = consistentRead,
                 ?scanIndexForward = scanIndexForward
             )
@@ -1897,7 +1978,7 @@ module Scripting =
         /// <param name="keyCondition">Key condition expression.</param>
         /// <param name="filterCondition">Filter condition expression.</param>
         /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-        /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+        /// <param name="continuationToken">ContinuationToken from the previous page.</param>
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
         member t.QueryPaginated
@@ -1905,15 +1986,15 @@ module Scripting =
                 keyCondition: Expr<'TRecord -> bool>,
                 ?filterCondition: Expr<'TRecord -> bool>,
                 ?limit: int,
-                ?exclusiveStartKey: IndexKey,
+                ?continuationToken: string,
                 ?consistentRead: bool,
                 ?scanIndexForward: bool
-            ) : PaginatedResult<'TRecord, IndexKey> =
+            ) : PaginatedResult<'TRecord> =
             t.QueryPaginatedAsync(
                 keyCondition,
                 ?filterCondition = filterCondition,
                 ?limit = limit,
-                ?exclusiveStartKey = exclusiveStartKey,
+                ?continuationToken = continuationToken,
                 ?consistentRead = consistentRead,
                 ?scanIndexForward = scanIndexForward
             )
@@ -1929,7 +2010,7 @@ module Scripting =
         /// <param name="projection">Projection expression.</param>
         /// <param name="filterCondition">Filter condition expression.</param>
         /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-        /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+        /// <param name="continuationToken">ContinuationToken from the previous page.</param>
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
         member t.QueryProjectedPaginated<'TProjection>
@@ -1938,16 +2019,16 @@ module Scripting =
                 projection: ProjectionExpression<'TRecord, 'TProjection>,
                 ?filterCondition: ConditionExpression<'TRecord>,
                 ?limit: int,
-                ?exclusiveStartKey: IndexKey,
+                ?continuationToken: string,
                 ?consistentRead: bool,
                 ?scanIndexForward: bool
-            ) : PaginatedResult<'TProjection, IndexKey> =
+            ) : PaginatedResult<'TProjection> =
             t.QueryProjectedPaginatedAsync(
                 keyCondition,
                 projection,
                 ?filterCondition = filterCondition,
                 ?limit = limit,
-                ?exclusiveStartKey = exclusiveStartKey,
+                ?continuationToken = continuationToken,
                 ?consistentRead = consistentRead,
                 ?scanIndexForward = scanIndexForward
             )
@@ -1962,7 +2043,7 @@ module Scripting =
         /// <param name="projection">Projection expression.</param>
         /// <param name="filterCondition">Filter condition expression.</param>
         /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-        /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+        /// <param name="continuationToken">ContinuationToken from the previous page.</param>
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         /// <param name="scanIndexForward">Specifies the order in which to evaluate results. Either ascending (true) or descending (false).</param>
         member t.QueryProjectedPaginated<'TProjection>
@@ -1971,16 +2052,16 @@ module Scripting =
                 projection: Expr<'TRecord -> 'TProjection>,
                 ?filterCondition: Expr<'TRecord -> bool>,
                 ?limit: int,
-                ?exclusiveStartKey: IndexKey,
+                ?continuationToken: string,
                 ?consistentRead: bool,
                 ?scanIndexForward: bool
-            ) : PaginatedResult<'TProjection, IndexKey> =
+            ) : PaginatedResult<'TProjection> =
             t.QueryProjectedPaginatedAsync(
                 keyCondition,
                 projection,
                 ?filterCondition = filterCondition,
                 ?limit = limit,
-                ?exclusiveStartKey = exclusiveStartKey,
+                ?continuationToken = continuationToken,
                 ?consistentRead = consistentRead,
                 ?scanIndexForward = scanIndexForward
             )
@@ -1995,6 +2076,7 @@ module Scripting =
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         member t.Scan(?filterCondition: ConditionExpression<'TRecord>, ?limit: int, ?consistentRead: bool) : 'TRecord[] =
             t.ScanAsync(?filterCondition = filterCondition, ?limit = limit, ?consistentRead = consistentRead)
+            |> AsyncEnumerable.toArrayAsync
             |> Task.RunSynchronously
 
         /// <summary>
@@ -2005,6 +2087,7 @@ module Scripting =
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         member t.Scan(filterCondition: Expr<'TRecord -> bool>, ?limit: int, ?consistentRead: bool) : 'TRecord[] =
             t.ScanAsync(filterCondition, ?limit = limit, ?consistentRead = consistentRead)
+            |> AsyncEnumerable.toArrayAsync
             |> Task.RunSynchronously
 
 
@@ -2025,6 +2108,7 @@ module Scripting =
                 ?consistentRead: bool
             ) : 'TProjection[] =
             t.ScanProjectedAsync(projection, ?filterCondition = filterCondition, ?limit = limit, ?consistentRead = consistentRead)
+            |> AsyncEnumerable.toArrayAsync
             |> Task.RunSynchronously
 
         /// <summary>
@@ -2044,6 +2128,7 @@ module Scripting =
                 ?consistentRead: bool
             ) : 'TProjection[] =
             t.ScanProjectedAsync(projection, ?filterCondition = filterCondition, ?limit = limit, ?consistentRead = consistentRead)
+            |> AsyncEnumerable.toArrayAsync
             |> Task.RunSynchronously
 
         /// <summary>
@@ -2051,19 +2136,19 @@ module Scripting =
         /// </summary>
         /// <param name="filterCondition">Filter condition expression.</param>
         /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-        /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+        /// <param name="continuationToken">ContinuationToken from the previous page.</param>
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         member t.ScanPaginated
             (
                 ?filterCondition: ConditionExpression<'TRecord>,
                 ?limit: int,
-                ?exclusiveStartKey: TableKey,
+                ?continuationToken: string,
                 ?consistentRead: bool
-            ) : PaginatedResult<'TRecord, TableKey> =
+            ) : PaginatedResult<'TRecord> =
             t.ScanPaginatedAsync(
                 ?filterCondition = filterCondition,
                 ?limit = limit,
-                ?exclusiveStartKey = exclusiveStartKey,
+                ?continuationToken = continuationToken,
                 ?consistentRead = consistentRead
             )
             |> Task.RunSynchronously
@@ -2074,16 +2159,16 @@ module Scripting =
         /// </summary>
         /// <param name="filterCondition">Filter condition expression.</param>
         /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-        /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+        /// <param name="continuationToken">ContinuationToken from the previous page.</param>
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         member t.ScanPaginated
             (
                 filterCondition: Expr<'TRecord -> bool>,
                 ?limit: int,
-                ?exclusiveStartKey: TableKey,
+                ?continuationToken: string,
                 ?consistentRead: bool
-            ) : PaginatedResult<'TRecord, TableKey> =
-            t.ScanPaginatedAsync(filterCondition, ?limit = limit, ?exclusiveStartKey = exclusiveStartKey, ?consistentRead = consistentRead)
+            ) : PaginatedResult<'TRecord> =
+            t.ScanPaginatedAsync(filterCondition, ?limit = limit, ?continuationToken = continuationToken, ?consistentRead = consistentRead)
             |> Task.RunSynchronously
 
 
@@ -2095,21 +2180,21 @@ module Scripting =
         /// <param name="projection">Projection expression.</param>
         /// <param name="filterCondition">Filter condition expression.</param>
         /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-        /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+        /// <param name="continuationToken">ContinuationToken from the previous page.</param>
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         member t.ScanProjectedPaginated<'TProjection>
             (
                 projection: ProjectionExpression<'TRecord, 'TProjection>,
                 ?filterCondition: ConditionExpression<'TRecord>,
                 ?limit: int,
-                ?exclusiveStartKey: TableKey,
+                ?continuationToken: string,
                 ?consistentRead: bool
-            ) : PaginatedResult<'TProjection, TableKey> =
+            ) : PaginatedResult<'TProjection> =
             t.ScanProjectedPaginatedAsync(
                 projection,
                 ?filterCondition = filterCondition,
                 ?limit = limit,
-                ?exclusiveStartKey = exclusiveStartKey,
+                ?continuationToken = continuationToken,
                 ?consistentRead = consistentRead
             )
             |> Task.RunSynchronously
@@ -2122,21 +2207,21 @@ module Scripting =
         /// <param name="projection">Projection expression.</param>
         /// <param name="filterCondition">Filter condition expression.</param>
         /// <param name="limit">Maximum number of items per page - DynamoDB default is used if not specified.</param>
-        /// <param name="exclusiveStartKey">LastEvaluatedKey from the previous page.</param>
+        /// <param name="continuationToken">ContinuationToken from the previous page.</param>
         /// <param name="consistentRead">Specify whether to perform consistent read operation.</param>
         member t.ScanProjectedPaginated<'TProjection>
             (
                 projection: Expr<'TRecord -> 'TProjection>,
                 ?filterCondition: Expr<'TRecord -> bool>,
                 ?limit: int,
-                ?exclusiveStartKey: TableKey,
+                ?continuationToken: string,
                 ?consistentRead: bool
-            ) : PaginatedResult<'TProjection, TableKey> =
+            ) : PaginatedResult<'TProjection> =
             t.ScanProjectedPaginatedAsync(
                 projection,
                 ?filterCondition = filterCondition,
                 ?limit = limit,
-                ?exclusiveStartKey = exclusiveStartKey,
+                ?continuationToken = continuationToken,
                 ?consistentRead = consistentRead
             )
             |> Task.RunSynchronously

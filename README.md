@@ -54,6 +54,19 @@ let qResults = table.Query(keyCondition = <@ fun r -> r.ProcessId = 0 @>,
 let sResults = table.Scan <@ fun r -> r.Started.Value >= DateTimeOffset.Now - TimeSpan.FromMinutes 1.  @>
 ```
 
+`QueryAsync` and `ScanAsync` (and their `Projected` variants) return an `IAsyncEnumerable`, requesting pages lazily as the results are enumerated.
+Enumerating the same stream again re-runs the request. Use [FSharp.Control.TaskSeq](https://github.com/fsprojects/FSharp.Control.TaskSeq) to consume them:
+
+```fsharp
+open FSharp.Control
+
+task {
+    // Items are processed as each page arrives; for bounded results, collect them with TaskSeq.toArrayAsync
+    for item in table.ScanAsync(<@ fun r -> Option.isSome r.Started @>) do
+        printfn "%s" item.Name
+}
+```
+
 Values can be updated using quoted update expressions:
 
 ```fsharp
@@ -191,16 +204,13 @@ Pagination is supported on both scans & queries:
 ```fsharp
 let firstPage = table.ScanPaginated(limit = 100)
 printfn "First 100 results = %A" firstPage.Records
-match firstPage.LastEvaluatedKey with
-| Some key ->
-    let nextPage = table.ScanPaginated(limit = 100, exclusiveStartKey = key)
+match firstPage.ContinuationToken with
+| Some token ->
+    let nextPage = table.ScanPaginated(limit = 100, continuationToken = token)
+    printfn "Next 100 results = %A" nextPage.Records
+| None -> ()
 ```
-Note that the `exclusiveStartKey` on paginated queries must include both the table key fields and the index fields (if querying an LSI or GSI).
-This is accomplished via the `IndexKey` type - if constructing manually (eg deserialising a start key from an API call):
-```fsharp
-let startKey = IndexKey.Combined(gsiHashValue, gsiRangeValue, TableKey.Hash(primaryKey))
-let page = table.QueryPaginated(<@ fun t -> t.GsiHash = gsiHashValue @>, limit = 100, exclusiveStartKey = startKey)
-```
+The token is not encrypted; key values it contains can be extracted by client code.
 
 ## Notes on value representation
 

@@ -76,14 +76,6 @@ type RecordTemplate<'TRecord> internal () =
     member _.ExtractKey(attributeValues: Dictionary<string, AttributeValue>) =
         PrimaryKeyStructure.ExtractKey(recordInfo.PrimaryKeyStructure, attributeValues)
 
-    /// <summary>
-    ///     Extracts the last evaluated key from the supplied attributes
-    /// </summary>
-    /// <param name="keySchema">Key schema for the index used for the Scan/Query</param>
-    /// <param name="attributeValues">Key attribute values</param>
-    member _.ExtractIndexKey(keySchema: TableKeySchema, attributeValues: Dictionary<string, AttributeValue>) =
-        RecordTableInfo.ExtractIndexKey(keySchema, recordInfo, attributeValues)
-
     /// Generates a conditional which verifies whether an item already exists.
     member _.ItemExists =
         let cond = mkItemExistsCondition recordInfo.PrimaryKeySchema
@@ -281,10 +273,6 @@ type RecordTemplate<'TRecord> internal () =
 
     /// Convert primary table key to attribute values
     member internal _.ToAttributeValues(key: TableKey) = PrimaryKeyStructure.ToAttributeValues(recordInfo.PrimaryKeyStructure, key)
-
-    /// Convert query (index) key to attribute values
-    member internal _.ToAttributeValues(key: IndexKey, schema: TableKeySchema) =
-        RecordTableInfo.IndexKeyToAttributeValues(schema, recordInfo, key)
 
     /// Converts a record instance to attribute values
     member internal _.ToAttributeValues(record: 'TRecord) =

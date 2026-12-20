@@ -7,6 +7,7 @@ open Microsoft.FSharp.Quotations
 
 open Swensen.Unquote
 open Xunit
+open FSharp.Control
 
 open FSharp.AWS.DynamoDB
 open FSharp.AWS.DynamoDB.Scripting
@@ -188,7 +189,7 @@ type ``Projection Expression Tests``(fixture: TableFixture) =
             |> Seq.map table.BatchPutItemsAsync
             |> Task.WhenAll
 
-        let! results = table.QueryProjectedAsync(<@ fun r -> r.HashKey = hKey @>, <@ fun r -> r.RangeKey @>)
+        let! results = table.QueryProjectedAsync(<@ fun r -> r.HashKey = hKey @>, <@ fun r -> r.RangeKey @>) |> TaskSeq.toArrayAsync
         test <@ set [ 1..200 ] = (results |> Seq.map int |> set) @>
     }
 
@@ -202,7 +203,7 @@ type ``Projection Expression Tests``(fixture: TableFixture) =
             |> Seq.map table.BatchPutItemsAsync
             |> Task.WhenAll
 
-        let! results = table.ScanProjectedAsync(<@ fun r -> r.RangeKey @>, filterCondition = <@ fun r -> r.HashKey = hKey @>)
+        let! results = table.ScanProjectedAsync(<@ fun r -> r.RangeKey @>, filterCondition = <@ fun r -> r.HashKey = hKey @>) |> TaskSeq.toArrayAsync
         test <@ set [ 1..200 ] = (results |> Seq.map int |> set) @>
     }
 

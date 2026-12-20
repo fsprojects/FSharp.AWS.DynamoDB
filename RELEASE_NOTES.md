@@ -1,4 +1,6 @@
 ### 1.0.0-alpha
+* **Breaking** `QueryAsync`, `ScanAsync`, `QueryProjectedAsync` and `ScanProjectedAsync` now return an `IAsyncEnumerable` [#14](https://github.com/fsprojects/FSharp.AWS.DynamoDB/issues/14)
+* **Breaking** Paginated queries and scans take and return an opaque string `ContinuationToken` instead of `exclusiveStartKey`/`LastEvaluatedKey`; `IndexKey` has been removed.
 * **Breaking** Removed obsolete table creation/initialization methods (`TableContext.Create`, `TableContext.CreateAsync`, `UpdateProvisionedThroughputAsync` and `VerifyTableAsync`)
 * **Breaking** Removed `metricsCollector` - consumed capacity is now published via the `FSharp.AWS.DynamoDB` OpenTelemetry meter
 

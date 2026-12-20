@@ -291,55 +291,6 @@ type RecordTableInfo with
 
     member info.GetPropertySchemata(propName: string) = defaultArg (info.PropertySchemata.TryFind propName) [||]
 
-    /// Extracts a IndexKey from attribute values
-    static member ExtractIndexKey
-        (
-            indexKeySchema: TableKeySchema,
-            recordInfo: RecordTableInfo,
-            attributeValues: Dictionary<string, AttributeValue>
-        ) =
-        let inline getValue (ks: KeyAttributeSchema) =
-            let notFound () = raise <| KeyNotFoundException(sprintf "attribute %A not found." ks.AttributeName)
-            let meta = recordInfo.Properties |> Array.find (fun p -> p.Name = ks.AttributeName)
-            let ok, av = attributeValues.TryGetValue ks.AttributeName
-            if ok then meta.Pickler.UnPickleUntyped av else notFound ()
-        match indexKeySchema with
-        | { HashKey = hk; RangeKey = Some rk; Type = PrimaryKey } ->
-            let hash = getValue hk
-            let range = getValue rk
-            IndexKey.Primary(TableKey.Combined(hash, range))
-        | { HashKey = hk; RangeKey = None; Type = PrimaryKey } ->
-            let hash = getValue hk
-            IndexKey.Primary(TableKey.Hash(hash))
-        | { HashKey = hk; RangeKey = Some rk; Type = LocalSecondaryIndex _ }
-        | { HashKey = hk; RangeKey = Some rk; Type = GlobalSecondaryIndex _ } ->
-            let hash = getValue hk
-            let range = getValue rk
-            IndexKey.Combined(hash, range, PrimaryKeyStructure.ExtractKey(recordInfo.PrimaryKeyStructure, attributeValues))
-        | { HashKey = hk; RangeKey = None; Type = LocalSecondaryIndex _ }
-        | { HashKey = hk; RangeKey = None; Type = GlobalSecondaryIndex _ } ->
-            let hash = getValue hk
-            IndexKey.Hash(hash, PrimaryKeyStructure.ExtractKey(recordInfo.PrimaryKeyStructure, attributeValues))
-
-    /// Converts given IndexKey to AttributeValue form
-    static member IndexKeyToAttributeValues(indexKeySchema: TableKeySchema, recordInfo: RecordTableInfo, key: IndexKey) =
-        let dict = PrimaryKeyStructure.ToAttributeValues(recordInfo.PrimaryKeyStructure, key.PrimaryKey)
-        let extractKey (ks: KeyAttributeSchema) (value: obj) =
-            if obj.ReferenceEquals(value, null) then
-                invalidArg ks.AttributeName "Key value was not specified."
-            let meta = recordInfo.Properties |> Array.find (fun p -> p.Name = ks.AttributeName)
-            let av = meta.Pickler.PickleUntyped value |> Option.get
-            dict[ks.AttributeName] <- av
-
-        match indexKeySchema with
-        | { Type = PrimaryKey } -> ()
-        | { HashKey = hk; RangeKey = Some rk } ->
-            extractKey hk key.HashKey
-            extractKey rk key.RangeKey
-        | { HashKey = hk; RangeKey = None } -> extractKey hk key.HashKey
-
-        dict
-
 
 type TableKeySchemata with
 

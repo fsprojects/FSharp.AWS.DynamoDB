@@ -179,47 +179,11 @@ type TableKey private (hashKey: obj, rangeKey: obj) =
             nullArg (nameof hashKey)
         TableKey(hashKey, rangeKey)
 
-/// Query (start/last evaluated) key identifier
-[<Struct; CustomEquality; NoComparison; StructuredFormatDisplay("{Format}")>]
-type IndexKey private (hashKey: obj, rangeKey: obj, primaryKey: TableKey) =
-    member _.HashKey = hashKey
-    member _.RangeKey = rangeKey
-    member _.IsRangeKeySpecified = rangeKey <> null
-    member _.PrimaryKey = primaryKey
-    member private _.Format =
-        match (hashKey, rangeKey) with
-        | null, null -> sprintf "{ Primary = %A }" primaryKey
-        | hk, null -> sprintf "{ HashKey = %A ; Primary = %A }" hk primaryKey
-        | hk, rk -> sprintf "{ HashKey = %A ; RangeKey = %A ; Primary = %A }" hk rk primaryKey
-
-    override x.ToString() = x.Format
-
-    override _.Equals o =
-        match o with
-        | :? IndexKey as qk' -> hashKey = qk'.HashKey && rangeKey = qk'.RangeKey && primaryKey = qk'.PrimaryKey
-        | _ -> false
-
-    override _.GetHashCode() = hash3 hashKey rangeKey primaryKey
-
-    /// Defines an index key using provided HashKey and primary TableKey
-    static member Hash<'HashKey>(hashKey: 'HashKey, primaryKey: TableKey) =
-        if obj.ReferenceEquals(hashKey, null) then
-            nullArg (nameof hashKey)
-        IndexKey(hashKey, null, primaryKey)
-
-    /// Defines an index key using combined HashKey, RangeKey and primary TableKey
-    static member Combined<'HashKey, 'RangeKey>(hashKey: 'HashKey, rangeKey: 'RangeKey, primaryKey: TableKey) =
-        if obj.ReferenceEquals(hashKey, null) then
-            nullArg (nameof hashKey)
-        IndexKey(hashKey, rangeKey, primaryKey)
-
-    // Defines an index key using just the primary TableKey
-    static member Primary(primaryKey: TableKey) = IndexKey(null, null, primaryKey)
-
 /// Pagination result type
-type PaginatedResult<'TRecord, 'Key> =
+type PaginatedResult<'TRecord> =
     { Records: 'TRecord[]
-      LastEvaluatedKey: 'Key option }
+      /// Opaque token to pass to the next paginated call to continue from this page; None when there are no more pages
+      ContinuationToken: string option }
 
     interface System.Collections.IEnumerable with
         member x.GetEnumerator() = x.Records.GetEnumerator()

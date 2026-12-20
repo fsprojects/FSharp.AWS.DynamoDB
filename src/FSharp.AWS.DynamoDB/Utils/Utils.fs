@@ -339,3 +339,81 @@ module internal Utils =
             for i in 0 .. list.Count - 1 do
                 newList.[i] <- f list.[i]
             newList
+
+    [<RequireQualifiedAccess>]
+    module AsyncEnumerable =
+        open System.Threading
+
+        /// Fetches a page given the continuation key and remaining item limit, returning its items and the next key
+        type internal FetchPage<'Key, 'T> = 'Key option -> int option -> CancellationToken -> Task<'T[] * 'Key option>
+
+        type private PageEnumerator<'Key, 'T>(fetch: FetchPage<'Key, 'T>, limit: int option, ct: CancellationToken, onDispose: unit -> unit) =
+            let mutable page: 'T[] = [||]
+            let mutable index = 0
+            let mutable nextKey: 'Key option = None
+            let mutable started = false
+            let mutable count = 0
+            let mutable current = Unchecked.defaultof<'T>
+            let remaining () = limit |> Option.map (fun l -> l - count)
+            let isLimitReached () =
+                match remaining () with
+                | Some r -> r <= 0
+                | None -> false
+
+            interface IAsyncEnumerator<'T> with
+                member _.Current = current
+                member _.MoveNextAsync() =
+                    task {
+                        let mutable result = None
+                        // Loops past empty pages, which DynamoDB returns when a filter excludes every evaluated item
+                        while result.IsNone do
+                            ct.ThrowIfCancellationRequested()
+                            if isLimitReached () then
+                                result <- Some false
+                            elif index < page.Length then
+                                current <- page[index]
+                                index <- index + 1
+                                count <- count + 1
+                                result <- Some true
+                            elif started && nextKey.IsNone then
+                                result <- Some false
+                            else
+                                let! items, next = fetch nextKey (remaining ()) ct
+                                started <- true
+                                page <- items
+                                index <- 0
+                                nextKey <- next
+                        return result.Value
+                    }
+                    |> ValueTask<bool>
+                member _.DisposeAsync() =
+                    onDispose ()
+                    ValueTask()
+
+        /// Lazily follows pages until there is no continuation key or the item limit is reached.
+        /// Each enumeration starts again from the first page.
+        let ofPages (limit: int option) (ct: CancellationToken) (fetch: FetchPage<'Key, 'T>) : IAsyncEnumerable<'T> =
+            { new IAsyncEnumerable<'T> with
+                member _.GetAsyncEnumerator(enumeratorCt) =
+                    // Honour both the method's token and one supplied when enumerating (eg via WithCancellation)
+                    if not enumeratorCt.CanBeCanceled || enumeratorCt = ct then
+                        new PageEnumerator<_, _>(fetch, limit, ct, ignore)
+                    elif not ct.CanBeCanceled then
+                        new PageEnumerator<_, _>(fetch, limit, enumeratorCt, ignore)
+                    else
+                        let linked = CancellationTokenSource.CreateLinkedTokenSource(ct, enumeratorCt)
+                        new PageEnumerator<_, _>(fetch, limit, linked.Token, linked.Dispose) }
+
+        /// Materialises a stream; only for enumerators that dispose synchronously, such as those from ofPages
+        let toArrayAsync (source: IAsyncEnumerable<'T>) : Task<'T[]> = task {
+            let results = ResizeArray<'T>()
+            let e = source.GetAsyncEnumerator()
+            try
+                let mutable more = true
+                while more do
+                    let! hasNext = e.MoveNextAsync()
+                    if hasNext then results.Add e.Current else more <- false
+            finally
+                e.DisposeAsync() |> ignore
+            return results.ToArray()
+        }
