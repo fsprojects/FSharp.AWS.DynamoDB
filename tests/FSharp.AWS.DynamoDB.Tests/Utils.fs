@@ -5,6 +5,7 @@ open System.IO
 open System.Collections.Generic
 
 open FsCheck
+open FsCheck.FSharp
 open Swensen.Unquote
 open Xunit
 
@@ -67,7 +68,8 @@ module Utils =
 
     type FsCheckGenerators =
         static member MemoryStream =
-            Arb.generate<byte[] option>
+            ArbMap.defaults
+            |> ArbMap.generate<byte[] option>
             |> Gen.map (function
                 | None -> null
                 | Some bs -> new MemoryStream(bs))
@@ -92,5 +94,7 @@ module Utils =
             Scripting.TableContext.Initialize<'TRecord>(client, tableName, Throughput.Provisioned throughput)
 
         interface IAsyncLifetime with
-            member _.InitializeAsync() = System.Threading.Tasks.Task.CompletedTask
-            member _.DisposeAsync() = client.DeleteTableAsync(tableName)
+            member _.InitializeAsync() = ValueTask.CompletedTask
+
+        interface IAsyncDisposable with
+            member _.DisposeAsync() = ValueTask(client.DeleteTableAsync(tableName))

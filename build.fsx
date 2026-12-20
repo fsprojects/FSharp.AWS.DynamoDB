@@ -86,7 +86,7 @@ Target.create "Build" (fun _ ->
         ""
     exec "dotnet" "restore" ".")
 
-Target.create "Test" (fun _ -> exec "dotnet" $"test --configuration Release -p:Version={release.NugetVersion} tests/FSharp.AWS.DynamoDB.Tests" ".")
+Target.create "Test" (fun _ -> exec "dotnet" $"test --configuration Release -p:Version={release.NugetVersion} --project tests/FSharp.AWS.DynamoDB.Tests" ".")
 
 // TODO: FSharp.Formatting docs
 Target.create "Docs" DoNothing

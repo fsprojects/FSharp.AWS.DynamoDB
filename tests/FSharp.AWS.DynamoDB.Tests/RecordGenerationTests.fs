@@ -12,7 +12,7 @@ open FSharp.AWS.DynamoDB
 module ``Record Generation Tests`` =
 
     type Test private () =
-        static let config = { Config.QuickThrowOnFailure with Arbitrary = [ typeof<FsCheckGenerators> ] }
+        static let config = Config.QuickThrowOnFailure.WithArbitrary([ typeof<FsCheckGenerators> ])
 
         static member RoundTrip<'Record when 'Record: equality>(?tolerateInequality) =
             let tolerateInequality = defaultArg tolerateInequality false
@@ -555,14 +555,14 @@ module ``Record Generation Tests`` =
 
     [<Fact>]
     let ``DateTimeOffset pickler encoding should preserve ordering`` () =
-        let config = { Config.QuickThrowOnFailure with MaxTest = 1000 }
+        let config = Config.QuickThrowOnFailure.WithMaxTest(1000)
         let pickler = DateTimeOffsetPickler()
         let inline cmp x y = sign (compare x y)
         Check.One(config, (fun (d1: DateTimeOffset, d2: DateTimeOffset) -> cmp d1 d2 = cmp (pickler.UnParse d1) (pickler.UnParse d2)))
 
     [<Fact>]
     let ``DateTimeOffset pickler encoding should preserve offsets`` () =
-        let config = { Config.QuickThrowOnFailure with MaxTest = 1000 }
+        let config = Config.QuickThrowOnFailure.WithMaxTest(1000)
         let pickler = DateTimeOffsetPickler()
         Check.One(
             config,
