@@ -18,10 +18,7 @@ System.Environment.GetCommandLineArgs()
 #r "nuget: Fake.Core.ReleaseNotes"
 #r "nuget: Fake.Tools.Git"
 #r "nuget: Fake.Core.Environment"
-#r "nuget: Fake.Core.UserInput"
 #r "nuget: Fake.IO.FileSystem"
-#r "nuget: Fake.Api.GitHub"
-#r "nuget: Octokit"
 #r "nuget: MSBuild.StructuredLogger, Version=2.2.243"
 
 open Fake.Core
@@ -31,7 +28,6 @@ open Fake.IO
 open Fake.IO.FileSystemOperators
 open Fake.IO.Globbing.Operators
 open Fake.Core.TargetOperators
-open Fake.Api
 
 // --------------------------------------------------------------------------------------
 // Information about the project to be used at NuGet
@@ -71,7 +67,6 @@ let exec cmd args dir =
     |> Proc.run
     |> ignore
 
-let getBuildParam = Environment.environVar
 let DoNothing = ignore
 // --------------------------------------------------------------------------------------
 // Build Targets
@@ -124,7 +119,8 @@ Target.create "Pack" (fun _ ->
                               ("PackageReleaseNotes", String.concat "\n" release.Notes) ] } })
         "FSharp.AWS.DynamoDB.sln")
 
-Target.create "ReleaseGitHub" (fun _ ->
+// Tags the release; .github/workflows/publish.yml then publishes to nuget.org and GitHub
+Target.create "Release" (fun _ ->
     let remote =
         Git.CommandHelper.getGitResult "" "remote -v"
         |> Seq.filter (fun (s: string) -> s.EndsWith("(push)"))
@@ -133,41 +129,13 @@ Target.create "ReleaseGitHub" (fun _ ->
             | None -> gitHome + "/" + gitName
             | Some(s: string) -> s.Split().[0]
 
-    Git.Staging.stageAll ""
-    Git.Commit.exec "" (sprintf "Bump version to %s" release.NugetVersion)
+    if not (Git.Information.isCleanWorkingCopy "") then
+        Git.Staging.stageAll ""
+        Git.Commit.exec "" (sprintf "Bump version to %s" release.NugetVersion)
     Git.Branches.pushBranch "" remote (Git.Information.getBranchName "")
 
     Git.Branches.tag "" release.NugetVersion
-    Git.Branches.pushTag "" remote release.NugetVersion
-
-    let client =
-        let token =
-            match getBuildParam "GITHUB_TOKEN" with
-            | s when not (isNullOrWhiteSpace s) -> s
-            | _ -> failwith "please set the GITHUB_TOKEN environment variable to a github personal access token with repo access."
-
-        GitHub.createClientWithToken token
-    let files = !!(nugetDir </> "*.nupkg")
-
-    // release on github
-    let cl =
-        client
-        |> GitHub.draftNewRelease gitOwner gitName release.NugetVersion (release.SemVer.PreRelease <> None) release.Notes
-    (cl, files)
-    ||> Seq.fold (fun acc e -> acc |> GitHub.uploadFile e)
-    |> GitHub.publishDraft
-    |> Async.RunSynchronously)
-
-Target.create "Push" (fun _ ->
-    let key =
-        match getBuildParam "NUGET_KEY" with
-        | s when not (isNullOrWhiteSpace s) -> s
-        | _ -> UserInput.getUserPassword "NuGet Key: "
-    let pushParams =
-        { NuGet.NuGet.NuGetPushParams.Create() with
-            ApiKey = Some key
-            Source = Some "https://api.nuget.org/v3/index.json" }
-    DotNet.nugetPush (fun o -> o.WithPushParams pushParams) (sprintf "%s**.*.nupkg" nugetDir))
+    Git.Branches.pushTag "" remote release.NugetVersion)
 
 Target.create "PushInternal" (fun _ ->
     CreateProcess.fromRawCommand "dotnet" [ "sleet"; "push"; nugetDir; "--source"; sleetSource; "--force" ]
@@ -180,7 +148,6 @@ Target.create "PushInternal" (fun _ ->
 // --------------------------------------------------------------------------------------
 Target.create "Default" DoNothing
 Target.create "ReleaseInternal" DoNothing
-Target.create "Release" DoNothing
 
 "Clean" ==> "Restore" ==> "Build" ==> "Test" ==> "Default"
 
@@ -188,6 +155,6 @@ Target.create "Release" DoNothing
 
 "Default" ==> "Pack" ==> "PushInternal" ==> "ReleaseInternal"
 
-"Default" ==> "Pack" ==> "ReleaseGitHub" ==> "Push" ==> "Release"
+"Default" ==> "Release"
 
 Target.runOrDefaultWithArguments "Default"

@@ -7,7 +7,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macOS-latest]
-        dotnet: ["10.0.x"]
+        dotnet: ["11.0.x"]
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -27,7 +27,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest]
-        dotnet: ["10.0.x"]
+        dotnet: ["11.0.x"]
     runs-on: ${{ matrix.os }}
 
     services:
