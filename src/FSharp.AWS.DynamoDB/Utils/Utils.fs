@@ -136,28 +136,6 @@ module internal Utils =
         member e.IsClosed = e.GetFreeVars() |> Seq.isEmpty
         member e.Substitute(v: Var, sub: Expr) = e.Substitute(fun w -> if v = w then Some sub else None)
 
-    type Environment with
-
-        /// <summary>
-        ///     Resolves an environment variable from the local machine.
-        ///     Variables are resolved using the following target order:
-        ///     Process, User and finally, Machine.
-        /// </summary>
-        /// <param name="variableName">Environment variable name.</param>
-        static member ResolveEnvironmentVariable(variableName: string) =
-            let aux found target =
-                if String.IsNullOrWhiteSpace found then
-                    Environment.GetEnvironmentVariable(variableName, target)
-                else
-                    found
-
-            Array.fold
-                aux
-                null
-                [| EnvironmentVariableTarget.Process
-                   EnvironmentVariableTarget.User
-                   EnvironmentVariableTarget.Machine |]
-
     /// Variations of DerivedPatterns.SpecificCall which correctly
     /// recognizes methods of generic types
     /// See also https://github.com/fsharp/fsharp/issues/546
@@ -277,13 +255,6 @@ module internal Utils =
                         yield (t, s)
         }
 
-    /// Gets the home path for the current user
-    let getHomePath () =
-        match Environment.OSVersion.Platform with
-        | PlatformID.Unix
-        | PlatformID.MacOSX -> Environment.GetEnvironmentVariable "HOME"
-        | _ -> Environment.ExpandEnvironmentVariables "%HOMEDRIVE%%HOMEPATH%"
-
     [<RequireQualifiedAccess>]
     module ResizeArray =
         let mapToArray f (list: ResizeArray<_>) =
@@ -299,45 +270,57 @@ module internal Utils =
         /// Fetches a page given the continuation key and remaining item limit, returning its items and the next key
         type internal FetchPage<'Key, 'T> = 'Key option -> int option -> CancellationToken -> Task<'T[] * 'Key option>
 
+        type private Cursor<'Key> =
+            | Start
+            | Next of 'Key
+            | Done
+
         type private PageEnumerator<'Key, 'T>(fetch: FetchPage<'Key, 'T>, limit: int option, ct: CancellationToken, onDispose: unit -> unit) =
-            let mutable page: 'T[] = [||]
-            let mutable index = 0
-            let mutable nextKey: 'Key option = None
-            let mutable started = false
-            let mutable count = 0
-            let mutable current = Unchecked.defaultof<'T>
-            let remaining () = limit |> Option.map (fun l -> l - count)
-            let isLimitReached () =
-                match remaining () with
-                | Some r -> r <= 0
-                | None -> false
+            let mutable items = Seq.empty<'T>.GetEnumerator()
+            let mutable cursor = Start
+            let mutable remaining = limit
+
+            // ValueNone means the current page is exhausted and another must be fetched
+            let tryNext () =
+                ct.ThrowIfCancellationRequested()
+                if items.MoveNext() then
+                    ValueSome true
+                else
+                    match cursor with
+                    | Done -> ValueSome false
+                    | _ -> ValueNone
+
+            // Loops past empty pages, which DynamoDB returns when a filter excludes every evaluated item
+            let fetchNext () = task {
+                let mutable result = ValueNone
+                while result.IsNone do
+                    let start =
+                        match cursor with
+                        | Next key -> Some key
+                        | _ -> None
+                    let! page, next = fetch start remaining ct
+                    // Fetch is asked for at most the remaining count, but truncate so the limit never relies on it
+                    let page =
+                        match remaining with
+                        | Some r when page.Length > r -> Array.truncate r page
+                        | _ -> page
+                    remaining <- remaining |> Option.map (fun r -> r - page.Length)
+                    cursor <-
+                        match next with
+                        | Some key when remaining <> Some 0 -> Next key
+                        | _ -> Done
+                    items <- (page :> seq<'T>).GetEnumerator()
+                    result <- tryNext ()
+                return result.Value
+            }
 
             interface IAsyncEnumerator<'T> with
-                member _.Current = current
+                member _.Current = items.Current
+                // Items already buffered complete synchronously, so only page fetches allocate a Task
                 member _.MoveNextAsync() =
-                    task {
-                        let mutable result = None
-                        // Loops past empty pages, which DynamoDB returns when a filter excludes every evaluated item
-                        while result.IsNone do
-                            ct.ThrowIfCancellationRequested()
-                            if isLimitReached () then
-                                result <- Some false
-                            elif index < page.Length then
-                                current <- page[index]
-                                index <- index + 1
-                                count <- count + 1
-                                result <- Some true
-                            elif started && nextKey.IsNone then
-                                result <- Some false
-                            else
-                                let! items, next = fetch nextKey (remaining ()) ct
-                                started <- true
-                                page <- items
-                                index <- 0
-                                nextKey <- next
-                        return result.Value
-                    }
-                    |> ValueTask<bool>
+                    match tryNext () with
+                    | ValueSome r -> ValueTask<bool> r
+                    | ValueNone -> ValueTask<bool>(fetchNext ())
                 member _.DisposeAsync() =
                     onDispose ()
                     ValueTask()

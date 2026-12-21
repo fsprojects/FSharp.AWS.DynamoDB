@@ -158,6 +158,43 @@ type ``Pagination Tests``(fixture: TableFixture) =
         shouldFailwith<_, ArgumentException> (fun () -> ContinuationToken.encode key |> ContinuationToken.decode [ primary ])
 
     [<Fact>]
+    let ``Continuation token codec round-trips arbitrary attributes`` () =
+        // DynamoDB strings are UTF-8, so exclude nulls and lone surrogates that can't survive encoding
+        let isValid (s: string) = not (isNull s) && Text.Encoding.UTF8.GetString(Text.Encoding.UTF8.GetBytes s) = s
+        let roundTrip (attrs: (string * Choice<string, string, byte[]>) list) =
+            let attrs =
+                attrs
+                |> List.choose (fun (name, attr) ->
+                    match attr with
+                    | Choice1Of3 s when isValid name && isValid s -> Some(name, ContinuationToken.S s)
+                    | Choice2Of3 n when isValid name && isValid n -> Some(name, ContinuationToken.N n)
+                    | Choice3Of3 b when isValid name && not (isNull b) -> Some(name, ContinuationToken.B b)
+                    | _ -> None)
+            ContinuationToken.read (ContinuationToken.write attrs) = Some attrs
+        FsCheck.Check.One(FsCheck.Config.QuickThrowOnFailure.WithMaxTest(500), roundTrip)
+
+    [<Fact>]
+    let ``Continuation token decode reports why a token is rejected`` () =
+        let primary =
+            { HashKey = { AttributeName = "H"; KeyType = ScalarAttributeType.S }
+              RangeKey = None
+              Type = PrimaryKey }
+        let tokenOf (bytes: byte[]) = "1." + Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        let valid = ContinuationToken.encode (Dictionary([ KeyValuePair("H", AttributeValue(S = "hash")) ]))
+        let otherKey = ContinuationToken.encode (Dictionary([ KeyValuePair("X", AttributeValue(S = "hash")) ]))
+        // Count 1, name "H", binary type with a length far beyond the payload
+        let hugeBinary = ContinuationToken.write [ ("H", ContinuationToken.B [||]) ] |> Array.take 7 |> fun b -> Array.append b [| 0xFFuy; 0xFFuy; 0xFFuy; 0x7Fuy |]
+        let decode = ContinuationToken.tryDecode [ primary ]
+        test <@ Result.isOk (decode valid) @>
+        test <@ decode null = Error ContinuationToken.Malformed @>
+        test <@ decode "garbage" = Error ContinuationToken.Malformed @>
+        test <@ decode "1.!!!" = Error ContinuationToken.Malformed @>
+        test <@ decode (valid.Substring(0, valid.Length - 2)) = Error ContinuationToken.Malformed @>
+        test <@ decode (tokenOf hugeBinary) = Error ContinuationToken.Malformed @>
+        test <@ decode ("2." + valid.Substring 2) = Error ContinuationToken.UnsupportedVersion @>
+        test <@ decode otherKey = Error ContinuationToken.WrongKeySchema @>
+
+    [<Fact>]
     let ``Limit below 1 is rejected`` () =
         shouldFailwith<_, ArgumentOutOfRangeException> (fun () -> table.QueryPaginated(<@ fun r -> r.HashKey = "hk" @>, limit = 0))
         shouldFailwith<_, ArgumentOutOfRangeException> (fun () -> table.ScanPaginated(limit = -1))

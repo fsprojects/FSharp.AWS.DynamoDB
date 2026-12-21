@@ -215,7 +215,6 @@ type private LimitType =
         | Count l -> count < l
         | All -> true
         | Default -> false
-    static member AllOrCount(l: int option) = l |> Option.map Count |> Option.defaultValue All
     static member DefaultOrCount(l: int option) = l |> Option.map Count |> Option.defaultValue Default
 
 /// Opaque encoding of DynamoDB's LastEvaluatedKey
@@ -227,63 +226,128 @@ module internal ContinuationToken =
     [<Literal>]
     let private Version = "1."
 
+    /// Key attributes can only be strings, numbers or binary
+    type KeyAttribute =
+        | S of string
+        | N of string
+        | B of byte[]
+
+    type DecodeError =
+        | Malformed
+        | UnsupportedVersion
+        | WrongKeySchema
+
+    let private ofAttributeValue name (av: AttributeValue) =
+        if av.IsSSet then S av.S
+        elif av.IsNSet then N av.N
+        elif av.IsBSet then B(av.B.ToArray())
+        else invalidOp $"Unsupported type for key attribute '{name}'."
+
+    let private toAttributeValue =
+        function
+        | S s -> AttributeValue(S = s)
+        | N n -> AttributeValue(N = n)
+        | B b -> AttributeValue(B = new MemoryStream(b))
+
+    let write (attrs: (string * KeyAttribute) list) : byte[] =
+        use ms = new MemoryStream()
+        use w = new BinaryWriter(ms)
+        w.Write attrs.Length
+        for name, attr in attrs do
+            w.Write name
+            match attr with
+            | S s ->
+                w.Write 'S'B
+                w.Write s
+            | N n ->
+                w.Write 'N'B
+                w.Write n
+            | B b ->
+                w.Write 'B'B
+                w.Write b.Length
+                w.Write b
+        w.Flush()
+        ms.ToArray()
+
+    let read (bytes: byte[]) : (string * KeyAttribute) list option =
+        use r = new BinaryReader(new MemoryStream(bytes))
+        let remaining () = r.BaseStream.Length - r.BaseStream.Position
+        let readAttribute () =
+            match r.ReadByte() with
+            | 'S'B -> Some(S(r.ReadString()))
+            | 'N'B -> Some(N(r.ReadString()))
+            | 'B'B ->
+                // ReadBytes allocates the requested length up front, so bound it by what's actually there
+                let length = r.ReadInt32()
+                if length >= 0 && int64 length <= remaining () then Some(B(r.ReadBytes length)) else None
+            | _ -> None
+        let rec loop count acc =
+            if count = 0 then
+                Some(List.rev acc)
+            else
+                let name = r.ReadString()
+                match readAttribute () with
+                | Some attr -> loop (count - 1) ((name, attr) :: acc)
+                | None -> None
+        try
+            match r.ReadInt32() with
+            | count when count < 0 -> None
+            | count -> loop count [] |> Option.filter (fun _ -> remaining () = 0L)
+        with
+        | :? IOException
+        | :? FormatException -> None
+
+    module private Base64Url =
+        let encode (bytes: byte[]) = Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+
+        let tryDecode (text: string) =
+            let base64 = text.Replace('-', '+').Replace('_', '/')
+            try
+                Some(Convert.FromBase64String(base64 + String('=', (4 - base64.Length % 4) % 4)))
+            with :? FormatException ->
+                None
+
     let private keyAttributeNames (schemas: TableKeySchema list) =
         schemas
         |> List.collect (fun s -> s.HashKey.AttributeName :: (s.RangeKey |> Option.map _.AttributeName |> Option.toList))
         |> set
 
     let encode (key: Dictionary<string, AttributeValue>) : string =
-        use ms = new MemoryStream()
-        use w = new BinaryWriter(ms)
-        w.Write key.Count
-        for KeyValue(name, av) in key |> Seq.sortBy _.Key do
-            w.Write name
-            // Key attributes can only be strings, numbers or binary
-            if av.IsSSet then
-                w.Write 'S'B
-                w.Write av.S
-            elif av.IsNSet then
-                w.Write 'N'B
-                w.Write av.N
-            elif av.IsBSet then
-                let bytes = av.B.ToArray()
-                w.Write 'B'B
-                w.Write bytes.Length
-                w.Write bytes
-            else
-                invalidOp $"Unsupported type for key attribute '{name}'."
-        w.Flush()
-        let base64Url = Convert.ToBase64String(ms.ToArray()).TrimEnd('=').Replace('+', '-').Replace('/', '_')
-        Version + base64Url
+        let attrs = [ for KeyValue(name, av) in key |> Seq.sortBy _.Key -> name, ofAttributeValue name av ]
+        Version + Base64Url.encode (write attrs)
 
-    let private tryRead (payload: string) =
-        try
-            let base64 = payload.Replace('-', '+').Replace('_', '/')
-            let padded = base64 + String('=', (4 - base64.Length % 4) % 4)
-            use r = new BinaryReader(new MemoryStream(Convert.FromBase64String padded))
-            let key = Dictionary<string, AttributeValue>()
-            for _ in 1 .. r.ReadInt32() do
-                let name = r.ReadString()
-                key[name] <-
-                    match r.ReadByte() with
-                    | 'S'B -> AttributeValue(S = r.ReadString())
-                    | 'N'B -> AttributeValue(N = r.ReadString())
-                    | 'B'B -> AttributeValue(B = new MemoryStream(r.ReadBytes(r.ReadInt32())))
-                    | _ -> failwith "unknown attribute type"
-            if r.BaseStream.Position = r.BaseStream.Length then Some key else None
-        with _ ->
-            None
+    // Base64url has no '.', so a digit prefix ending in one can only be another version's token
+    let private hasVersionPrefix (token: string) =
+        let dot = token.IndexOf '.'
+        dot > 0 && token |> Seq.take dot |> Seq.forall Char.IsDigit
 
     /// Decodes a token, checking it holds exactly the key attributes of the table and index being read
+    let tryDecode (expectedSchemas: TableKeySchema list) (token: string) : Result<Dictionary<string, AttributeValue>, DecodeError> =
+        if isNull token then
+            Error Malformed
+        elif not (token.StartsWith(Version, StringComparison.Ordinal)) then
+            Error(if hasVersionPrefix token then UnsupportedVersion else Malformed)
+        else
+            match token.Substring Version.Length |> Base64Url.tryDecode |> Option.bind read with
+            | None -> Error Malformed
+            // Sorted list comparison so duplicate names don't collapse as they would in a set
+            | Some attrs when List.sort (List.map fst attrs) <> Set.toList (keyAttributeNames expectedSchemas) -> Error WrongKeySchema
+            | Some attrs ->
+                let key = Dictionary()
+                for name, attr in attrs do
+                    key[name] <- toAttributeValue attr
+                Ok key
+
     let decode (expectedSchemas: TableKeySchema list) (token: string) : Dictionary<string, AttributeValue> =
-        let decoded =
-            if token <> null && token.StartsWith Version then
-                tryRead (token.Substring Version.Length)
-            else
-                None
-        match decoded with
-        | Some key when set key.Keys = keyAttributeNames expectedSchemas -> key
-        | _ -> invalidArg "continuationToken" "Continuation token is invalid, or is from a different table, index or library version."
+        match tryDecode expectedSchemas token with
+        | Ok key -> key
+        | Error error ->
+            let reason =
+                match error with
+                | Malformed -> "is malformed"
+                | UnsupportedVersion -> "is from an incompatible library version"
+                | WrongKeySchema -> "is from a different table or index"
+            invalidArg "continuationToken" $"Continuation token {reason}."
 
 /// Helpers for identifying Failed Precondition check outcomes emanating from <c>PutItem</c>, <c>UpdateItem</c> or <c>DeleteItem</c>
 module Precondition =
@@ -1484,20 +1548,11 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
 and Transaction(client: IAmazonDynamoDB) =
     let transactionItems = ResizeArray<TransactWriteItem>()
 
-
     let returnConsumedCapacity () =
         if Meter.isEnabled () then
             ReturnConsumedCapacity.TOTAL
         else
             ReturnConsumedCapacity.NONE
-
-    let tableNameForItem (item: TransactWriteItem) =
-        match item.Put, item.ConditionCheck, item.Delete, item.Update with
-        | null, null, null, null -> invalidArg "item" "must contain a Put, ConditionCheck, Delete, or Update operation."
-        | p, null, null, null -> p.TableName
-        | _, c, null, null -> c.TableName
-        | _, _, d, null -> d.TableName
-        | _, _, _, u -> u.TableName
 
     /// <summary>
     ///    Adds a Put operation to the transaction.
@@ -1592,33 +1647,6 @@ and Transaction(client: IAmazonDynamoDB) =
             response.ConsumedCapacity |> Seq.iter (fun c -> Meter.recordConsumedCapacity "TransactWriteItems" c)
     }
 
-// Deprecated factory method, to be removed. Replaced with
-// 1. TableContext<'T> ctor (synchronous)
-// 2. VerifyOrCreateTableAsync OR VerifyTableAsync (explicitly async to signify that verification/creation is a costly and/or privileged operation)
-type TableContext internal () =
-
-    static member private CreateAsyncImpl<'TRecord>
-        (
-            client: IAmazonDynamoDB,
-            tableName: string,
-            ?verifyTable: bool,
-            ?createIfNotExists: bool,
-            ?provisionedThroughput: ProvisionedThroughput,
-            ?ct: CancellationToken
-        ) =
-        task {
-            let context = TableContext<'TRecord>(client, tableName)
-            if createIfNotExists = Some true then
-                let throughput =
-                    match provisionedThroughput with
-                    | Some p -> p
-                    | None -> ProvisionedThroughput(10L, 10L)
-                do! context.VerifyOrCreateTableAsync(Throughput.Provisioned throughput, ?ct = ct) |> Task.Ignore
-            elif verifyTable <> Some false then
-                do! context.VerifyTableAsync(?ct = ct)
-            return context
-        }
-
 /// <summary>
 /// Sync-over-Async helpers that can be opted-into when working in scripting scenarios.
 /// For normal usage, the <c>Async</c> versions of any given API is recommended, in order to ensure one
@@ -1649,7 +1677,7 @@ module Scripting =
         /// <param name="throughput">Throughput to configure if the Table does not yet exist.</param>
         static member Initialize<'TRecord>(client: IAmazonDynamoDB, tableName: string, throughput) : TableContext<'TRecord> =
             let context = TableContext<'TRecord>(client, tableName)
-            let _desc = context.VerifyOrCreateTableAsync(throughput) |> Task.RunSynchronously
+            context.VerifyOrCreateTableAsync(throughput) |> Task.RunSynchronously |> ignore
             context
 
     type TableContext<'TRecord> with
@@ -2225,12 +2253,23 @@ module Scripting =
             )
             |> Task.RunSynchronously
 
+        /// <summary>
+        /// Adjusts the Table's configuration via <c>UpdateTable</c> if the <c>throughput</c> or <c>streaming</c> are not as specified.<br/>
+        /// See <c>UpdateTableIfRequiredAsync</c> for details.
+        /// </summary>
+        /// <param name="throughput">Throughput configuration to use for the table.</param>
+        /// <param name="streaming">Optional streaming configuration to apply for the table. Default: do not change.</param>
+        /// <param name="custom">Callback to post-process the <c>UpdateTableRequest</c>. <c>UpdateTable</c> is inhibited if it returns <c>false</c> and no other configuration requires a change.</param>
+        /// <param name="currentTableDescription">Current table configuration, if known. Retrieved via <c>DescribeTable</c> if not supplied.</param>
+        member t.UpdateTableIfRequired(?throughput: Throughput, ?streaming, ?custom, ?currentTableDescription) : TableDescription =
+            t.UpdateTableIfRequiredAsync(
+                ?throughput = throughput,
+                ?streaming = streaming,
+                ?custom = custom,
+                ?currentTableDescription = currentTableDescription
+            )
+            |> Task.RunSynchronously
 
-        /// <summary>Updates the underlying table with supplied provisioned throughput.</summary>
-        /// <param name="provisionedThroughput">Provisioned throughput to use on table.</param>
-        member t.UpdateProvisionedThroughput(provisionedThroughput: ProvisionedThroughput) : unit =
-            let spec = Throughput.Provisioned provisionedThroughput
-            t.UpdateTableIfRequiredAsync(spec) |> Task.Ignore |> Task.RunSynchronously
 
 /// Helpers for working with <c>Transaction</c>
 module Transaction =
