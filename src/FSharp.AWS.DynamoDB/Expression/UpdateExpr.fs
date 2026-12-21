@@ -1,6 +1,9 @@
 ﻿module internal FSharp.AWS.DynamoDB.UpdateExpr
 
 open System
+open System.Collections.Generic
+
+open Amazon.DynamoDBv2.Model
 
 open Microsoft.FSharp.Quotations
 open Microsoft.FSharp.Quotations.Patterns
@@ -54,11 +57,16 @@ type UpdateOperation =
 
 /// Update value used for SET operations
 and [<NoComparison>] UpdateValue =
-    | Operand of Operand
-    | Op_Addition of Operand * Operand
-    | Op_Subtraction of Operand * Operand
-    | List_Append of Operand * Operand
-    | If_Not_Exists of AttributeId * Operand
+    | Operand of SetOperand
+    | Op_Addition of SetOperand * SetOperand
+    | Op_Subtraction of SetOperand * SetOperand
+    | List_Append of SetOperand * SetOperand
+
+/// Operand of a SET value; kept apart from Operand as if_not_exists is invalid in ADD/DELETE,
+/// and holds a plain Operand so it can't nest
+and [<NoComparison>] SetOperand =
+    | Op of Operand
+    | IfNotExists of AttributeId * Operand
 
 /// Update value operand
 and [<NoComparison>] Operand =
@@ -97,31 +105,37 @@ type UpdateOperations =
 
     member __.IsParametericExpr = __.NParams > 0
 
+type SetOperand with
+
+    /// if_not_exists can't omit its default, so empty lists and maps (which otherwise pickle to nothing) are written explicitly
+    static member EIfNotExists (pickler: Pickler) (attr: AttributeId) (op: Operand) =
+        match op with
+        | Undefined ->
+            match pickler.PickleType with
+            | PickleType.List -> IfNotExists(attr, Value(wrap (AttributeValue(L = ResizeArray()))))
+            | PickleType.Map -> IfNotExists(attr, Value(wrap (AttributeValue(M = Dictionary()))))
+            | _ -> invalidArg "expr" (sprintf "default value for '%s' has no DynamoDB representation." attr.Name)
+        | _ -> IfNotExists(attr, op)
+
 type UpdateValue with
 
-    static member EOp_Addition (left: Operand) (right: Operand) =
-        match left with
-        | Undefined -> Operand right
-        | _ ->
-            match right with
-            | Undefined -> Operand left
-            | _ -> Op_Addition(left, right)
+    static member EOp_Addition (left: SetOperand) (right: SetOperand) =
+        match left, right with
+        | Op Undefined, _ -> Operand right
+        | _, Op Undefined -> Operand left
+        | _ -> Op_Addition(left, right)
 
-    static member EOp_Subtraction (left: Operand) (right: Operand) =
-        match left with
-        | Undefined -> Operand right
-        | _ ->
-            match right with
-            | Undefined -> Operand left
-            | _ -> Op_Subtraction(left, right)
+    static member EOp_Subtraction (left: SetOperand) (right: SetOperand) =
+        match left, right with
+        | Op Undefined, _ -> Operand right
+        | _, Op Undefined -> Operand left
+        | _ -> Op_Subtraction(left, right)
 
-    static member EList_Append (left: Operand) (right: Operand) =
-        match left with
-        | Undefined -> Operand right
-        | _ ->
-            match right with
-            | Undefined -> Operand left
-            | _ -> List_Append(left, right)
+    static member EList_Append (left: SetOperand) (right: SetOperand) =
+        match left, right with
+        | Op Undefined, _ -> Operand right
+        | _, Op Undefined -> Operand left
+        | _ -> List_Append(left, right)
 
 type UpdateOperation with
 
@@ -137,7 +151,7 @@ type UpdateOperation with
 
     static member ESet attrId uv =
         match uv with
-        | Operand Undefined -> Remove attrId
+        | Operand(Op Undefined) -> Remove attrId
         | _ -> Set(attrId, uv)
 
 /// Extracts update expressions from a quoted record update predicate
@@ -277,35 +291,35 @@ let extractUpdateOps (exprs: IntermediateUpdateExprs) =
         | Value av when av.AttributeValue.N <> null -> FIndex(int av.AttributeValue.N)
         | _ -> invalidExpr ()
 
+    let rec extractSetOperand (pickler: Pickler) (expr: Expr) =
+        match expr with
+        | PipeRight e
+        | PipeLeft e -> extractSetOperand pickler e
+        | SpecificCall2 <@ defaultArg @> (None, _, _, [ AttributeGet attr; operand ])
+        | SpecificCall2 <@ defaultArg @> (None, _, _, [ OptionSome(AttributeGet attr); operand ]) ->
+            SetOperand.EIfNotExists attr.Pickler attr.Id (extractOperand attr.Pickler operand)
+        | _ -> Op(extractOperand pickler expr)
+
     let rec extractUpdateValue (pickler: Pickler) (expr: Expr) =
         match expr with
         | PipeRight e
         | PipeLeft e -> extractUpdateValue pickler e
+        // Some v pickles as v, so eg Some(defaultArg r.A 0 + 1) can be written as the inner expression
+        | OptionSome e when not expr.IsClosed -> extractUpdateValue pickler e
         | SpecificCall2 <@ (+) @> (None, _, _, [ left; right ]) when pickler.PickleType = PickleType.Number ->
-            UpdateValue.EOp_Addition (extractOperand pickler left) (extractOperand pickler right)
+            UpdateValue.EOp_Addition (extractSetOperand pickler left) (extractSetOperand pickler right)
 
         | SpecificCall2 <@ (-) @> (None, _, _, [ left; right ]) when pickler.PickleType = PickleType.Number ->
-            UpdateValue.EOp_Subtraction (extractOperand pickler left) (extractOperand pickler right)
+            UpdateValue.EOp_Subtraction (extractSetOperand pickler left) (extractSetOperand pickler right)
 
-        | SpecificCall2 <@ Array.append @> (None, _, _, [ left; right ]) ->
-            UpdateValue.EList_Append (extractOperand pickler left) (extractOperand pickler right)
-
-        | SpecificCall2 <@ (@) @> (None, _, _, [ left; right ]) ->
-            UpdateValue.EList_Append (extractOperand pickler left) (extractOperand pickler right)
-
-        | ConsList(head, tail) -> UpdateValue.EList_Append (extractOperand pickler head) (extractOperand pickler tail)
-
+        | SpecificCall2 <@ Array.append @> (None, _, _, [ left; right ])
+        | SpecificCall2 <@ (@) @> (None, _, _, [ left; right ])
         | SpecificCall2 <@ List.append @> (None, _, _, [ left; right ]) ->
-            UpdateValue.EList_Append (extractOperand pickler left) (extractOperand pickler right)
+            UpdateValue.EList_Append (extractSetOperand pickler left) (extractSetOperand pickler right)
 
-        | SpecificCall2 <@ defaultArg @> (None, _, _, [ AttributeGet attr; operand ])
-        | OptionSome(SpecificCall2 <@ defaultArg @> (None, _, _, [ AttributeGet attr; operand ]))
-        | SpecificCall2 <@ defaultArg @> (None, _, _, [ OptionSome(AttributeGet attr); operand ]) ->
-            match extractOperand attr.Pickler operand with
-            | Undefined -> invalidExpr ()
-            | op -> If_Not_Exists(attr.Id, op)
+        | ConsList(head, tail) -> UpdateValue.EList_Append (extractSetOperand pickler head) (extractSetOperand pickler tail)
 
-        | _ -> extractOperand pickler expr |> Operand
+        | _ -> Operand(extractSetOperand pickler expr)
 
     let rec extractUpdateOp (parent: QuotedAttribute) (expr: Expr) : UpdateOperation =
         match expr with
@@ -378,13 +392,19 @@ let applyParams (uops: UpdateOperations) (inputValues: obj[]) =
         | Attribute attr -> Attribute(applyAttr attr)
         | _ -> op
 
+    let applySetOperand (op: SetOperand) =
+        match op with
+        | Op op -> Op(applyOperand op)
+        // A parameter may only turn out to have no representation once applied
+        | IfNotExists(attr, (Param(_, pickler) as op)) -> SetOperand.EIfNotExists pickler (applyAttr attr) (applyOperand op)
+        | IfNotExists(attr, op) -> IfNotExists(applyAttr attr, applyOperand op)
+
     let applyUpdateValue (uv: UpdateValue) =
         match uv with
-        | Operand op -> Operand(applyOperand op)
-        | Op_Addition(l, r) -> UpdateValue.EOp_Addition (applyOperand l) (applyOperand r)
-        | Op_Subtraction(l, r) -> UpdateValue.EOp_Subtraction (applyOperand l) (applyOperand r)
-        | List_Append(l, r) -> UpdateValue.EList_Append (applyOperand l) (applyOperand r)
-        | If_Not_Exists(attr, op) -> If_Not_Exists(applyAttr attr, applyOperand op)
+        | Operand op -> Operand(applySetOperand op)
+        | Op_Addition(l, r) -> UpdateValue.EOp_Addition (applySetOperand l) (applySetOperand r)
+        | Op_Subtraction(l, r) -> UpdateValue.EOp_Subtraction (applySetOperand l) (applySetOperand r)
+        | List_Append(l, r) -> UpdateValue.EList_Append (applySetOperand l) (applySetOperand r)
 
     let applyUpdateOp uop =
         match uop with
@@ -421,33 +441,33 @@ let writeUpdateExpression (writer: AttributeWriter) (uops: UpdateOperations) =
         | Undefined -> invalidOp "internal error: attempting to reference undefined value in update expression."
         | Param _ -> invalidOp "internal error: attempting to reference parametric value in update expression."
 
-    let writeUV value =
-        match value with
-        | Operand op -> writeOp op
-        | Op_Addition(l, r) ->
-            writeOp l
-            ! " + "
-            writeOp r
-        | Op_Subtraction(l, r) ->
-            writeOp l
-            ! " - "
-            writeOp r
-        | List_Append(l, r) ->
-            ! "(list_append("
-            writeOp l
-            ! ", "
-            writeOp r
-            ! "))"
-        | If_Not_Exists(attr, Undefined) ->
-            sprintf "attempting to populate If_Not_Exists(%s) clause with value of undefined representation." attr.Name
-            |> invalidOp
-
-        | If_Not_Exists(attr, op) ->
-            ! "(if_not_exists("
+    let writeSetOp op =
+        match op with
+        | Op op -> writeOp op
+        | IfNotExists(attr, op) ->
+            ! "if_not_exists("
             writeAttr attr
             ! ", "
             writeOp op
-            ! "))"
+            ! ")"
+
+    let writeUV value =
+        match value with
+        | Operand op -> writeSetOp op
+        | Op_Addition(l, r) ->
+            writeSetOp l
+            ! " + "
+            writeSetOp r
+        | Op_Subtraction(l, r) ->
+            writeSetOp l
+            ! " - "
+            writeSetOp r
+        | List_Append(l, r) ->
+            ! "list_append("
+            writeSetOp l
+            ! ", "
+            writeSetOp r
+            ! ")"
 
     let isFirstGp =
         let mutable lastId = -1
