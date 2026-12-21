@@ -5,6 +5,7 @@
 * **Breaking** Removed obsolete table creation/initialization methods (`TableContext.Create`, `TableContext.CreateAsync`, `UpdateProvisionedThroughput`, `UpdateProvisionedThroughputAsync` and `VerifyTableAsync`)
 * **Breaking** Removed `metricsCollector`/`WithMetricsCollector` - consumed capacity is now published via the `FSharp.AWS.DynamoDB` OpenTelemetry meter
 * **Breaking** Removed `AWSCredentials.FromEnvironmentVariables` and `AWSCredentials.FromCredentialsStore` extensions - use the [SDK credentials](https://docs.aws.amazon.com/sdk-for-net/v4/developer-guide/creds-assign.html) options instead
+* Fixed expressions on map keys or nested fields containing special characters (eg `.` or `:`) or DynamoDB reserved words [#63](https://github.com/fsprojects/FSharp.AWS.DynamoDB/issues/63)
 
 ### 0.13.2-beta
 * Bump AWS DynamoDbv2 version to avoid [this data corruption bug](https://github.com/aws/aws-sdk-net/issues/4502) (thanks @njlr) [#89](https://github.com/fsprojects/FSharp.AWS.DynamoDB/pull/89)

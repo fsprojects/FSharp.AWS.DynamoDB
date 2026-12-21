@@ -343,6 +343,16 @@ type ``Update Expression Tests``(fixture: TableFixture) =
         test <@ Some 3L = item'.Map.TryFind "C" @>
 
     [<Fact>]
+    let ``Update map with special characters or reserved words in key`` () =
+        let k = "a.b:c_d-e+" + guid ()
+        let item = { mkItem () with Map = Map.ofList [ ("Size", 1L) ] }
+        let key = table.PutItem item
+        let item' = table.UpdateItem(key, <@ fun (r: R) -> { r with Map = r.Map |> Map.add k 2L } @>)
+        test <@ Some 2L = item'.Map.TryFind k @>
+        let item'' = table.UpdateItem(key, <@ fun (r: R) -> { r with Map = r.Map |> Map.remove "Size" } @>)
+        test <@ Map.ofList [ k, 2L ] = item''.Map @>
+
+    [<Fact>]
     let ``Update map with remove element`` () =
         let item = { mkItem () with Map = Map.ofList [ ("A", 1L); ("B", 2L) ] }
         let key = table.PutItem item

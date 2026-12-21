@@ -43,12 +43,6 @@ type AttributeId =
             | FParam _ -> true
             | _ -> false)
 
-    member id.Id =
-        mkString (fun append ->
-            append id.RootId
-            for nf in id.NestedAttributes do
-                append <| nf.Print())
-
     member id.Name =
         mkString (fun append ->
             append id.RootId
@@ -254,6 +248,19 @@ type QuotedAttribute =
 type AttributeWriter(names: Dictionary<string, string>, values: Dictionary<string, AttributeValue>) =
     static let cmp = AttributeValueComparer()
     let ids = Dictionary<AttributeValue, string>(cmp)
+    let fieldIds = Dictionary<string, string>()
+
+    // Nested names also need placeholders, as map keys may contain path syntax ('.', ':') or reserved words
+    let writeField (name: string) =
+        if not (isValidFieldName name) then
+            invalidArg name "map keys must be 1 to 64k long (as utf8)."
+        match fieldIds.TryGetValue name with
+        | true, id -> id
+        | false, _ ->
+            let id = sprintf "#FLD%d" fieldIds.Count
+            fieldIds.Add(name, id)
+            names[id] <- name
+            id
 
     new() = AttributeWriter(Dictionary(), Dictionary())
 
@@ -270,7 +277,13 @@ type AttributeWriter(names: Dictionary<string, string>, values: Dictionary<strin
             id
     member _.WriteAttribute(attr: AttributeId) =
         names[attr.RootId] <- attr.RootName
-        attr.Id
+        mkString (fun append ->
+            append attr.RootId
+            for nf in attr.NestedAttributes do
+                match nf with
+                | FField f -> append ("." + writeField f)
+                | FIndex i -> append (sprintf "[%d]" i)
+                | FParam _ -> invalidOp "internal error: attempting to write unapplied attribute parameter.")
 
 /// Recognizes Expr values of shape <@ fun p1 p2 ... -> body @>
 let extractExprParams (recordInfo: RecordTableInfo) (expr: Expr) =

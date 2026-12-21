@@ -384,6 +384,16 @@ type ``Conditional Expression Tests``(fixture: TableFixture) =
         table.PutItem(item, <@ fun r -> r.Map.Count >= map.Count @>) =! _key
 
     [<Fact>]
+    let ``Map-contains precondition with special characters or reserved words in key`` () =
+        // Keys must be written as expression attribute names, not inline in the path (#63)
+        for k in [ "a.b:c_d-e+" + guid (); "Size" ] do
+            let item = { mkItem () with Map = Map.ofList [ k, 1L ] }
+            let key = table.PutItem item
+            table.PutItem(item, <@ fun r -> r.Map |> Map.containsKey k @>) =! key
+            fun () -> table.PutItem(item, <@ fun r -> r.Map.ContainsKey(k + "x") @>)
+            |> shouldFailwith<_, ConditionalCheckFailedException>
+
+    [<Fact>]
     let ``Map-contains precondition`` () =
         let item = mkItem ()
         let _key = table.PutItem item

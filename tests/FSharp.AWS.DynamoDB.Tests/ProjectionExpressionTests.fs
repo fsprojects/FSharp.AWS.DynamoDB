@@ -138,6 +138,14 @@ type ``Projection Expression Tests``(fixture: TableFixture) =
         test <@ Some item.Guid = guid @>
 
     [<Fact>]
+    let ``Map projection with special characters or reserved words in key`` () =
+        let k = "a.b:c_d-e+" + guid ()
+        let item = { mkItem () with Map = Map.ofList [ k, 42L; "Size", 7L ] }
+        let key = table.PutItem item
+        let result = table.TryGetItemProjected(key, <@ fun r -> r.Map[k], r.Map["Size"] @>)
+        test <@ Some(42L, 7L) = result @>
+
+    [<Fact>]
     let ``Map projection`` () =
         let item = mkItem ()
         let key = table.PutItem(item)

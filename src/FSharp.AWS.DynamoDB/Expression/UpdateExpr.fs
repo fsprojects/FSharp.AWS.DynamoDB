@@ -357,7 +357,7 @@ let extractUpdateOps (exprs: IntermediateUpdateExprs) =
             if uop.Attribute.IsRangeKey && uop.Attribute.IsPrimaryKey then
                 invalidArg "expr" "update expression cannot update range key."
             uop)
-        |> Seq.sortBy (fun uop -> uop.Id, uop.Attribute.Id)
+        |> Seq.sortBy (fun uop -> uop.Id, uop.Attribute.Name)
         |> Seq.toArray
 
     if updateOps.Length = 0 then
@@ -400,7 +400,7 @@ let applyParams (uops: UpdateOperations) (inputValues: obj[]) =
         |> Seq.filter (function
             | Skip -> false
             | _ -> true)
-        |> Seq.sortBy (fun uop -> uop.Id, uop.Attribute.Id)
+        |> Seq.sortBy (fun uop -> uop.Id, uop.Attribute.Name)
         |> Seq.toArray
 
     { UpdateOps = updateOps'; NParams = 0 }
@@ -439,7 +439,7 @@ let writeUpdateExpression (writer: AttributeWriter) (uops: UpdateOperations) =
             writeOp r
             ! "))"
         | If_Not_Exists(attr, Undefined) ->
-            sprintf "attempting to populate If_Not_Exists(%s) clause with value of undefined representation." attr.Id
+            sprintf "attempting to populate If_Not_Exists(%s) clause with value of undefined representation." attr.Name
             |> invalidOp
 
         | If_Not_Exists(attr, op) ->
