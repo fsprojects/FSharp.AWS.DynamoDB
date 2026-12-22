@@ -71,6 +71,14 @@ module UpdateExprTypes =
 
     type R = UpdateExprRecord
 
+    type StrictRecord =
+        { [<HashKey>]
+          HashKey: string
+          [<NoDefaultValue>]
+          Strict: int64
+          Lenient: int64
+          Counts: Map<string, int64> }
+
 type ``Update Expression Tests``(fixture: TableFixture) =
 
     let rand = let r = Random.Shared in fun () -> int64 <| r.Next()
@@ -291,6 +299,35 @@ type ``Update Expression Tests``(fixture: TableFixture) =
         let key = table.PutItem item
         let item' = table.UpdateItem(key, <@ fun (r: R) -> { r with OptionalValue = Some(defaultArg r.OptionalValue 10L - 1L) } @>)
         test <@ Some 9L = item'.OptionalValue @>
+
+    [<Fact>]
+    let ``Arithmetic treats a missing non-optional number as its default`` () =
+        let item = mkItem ()
+        let key = table.PutItem item
+        clearAttribute table key "Value"
+        let item' = table.UpdateItem(key, <@ fun (r: R) -> { r with Value = r.Value + 2L } @>)
+        test <@ 2L = item'.Value @>
+
+    [<Fact>]
+    let ``List append treats a missing non-optional list as empty`` () =
+        let item = mkItem ()
+        let key = table.PutItem item
+        clearAttribute table key "List"
+        let appended = (table.UpdateItem(key, <@ fun (r: R) -> { r with List = r.List @ [ 42L ] } @>)).List
+        test <@ [ 42L ] = appended @>
+        clearAttribute table key "List"
+        let consed = (table.UpdateItem(key, <@ fun (r: R) -> { r with List = 42L :: r.List } @>)).List
+        test <@ [ 42L ] = consed @>
+
+    [<Fact>]
+    let ``Missing default is not applied to NoDefaultValue properties or map elements`` () =
+        let template = RecordTemplate.Define<StrictRecord>()
+        let strict = template.PrecomputeUpdateExpr <@ fun r -> { r with Strict = r.Strict + 1L } @>
+        let lenient = template.PrecomputeUpdateExpr <@ fun r -> { r with Lenient = r.Lenient + 1L } @>
+        let mapElem = template.PrecomputeUpdateExpr <@ fun r -> { r with Counts = r.Counts |> Map.add "k" (r.Counts["k"] + 1L) } @>
+        test <@ not (strict.Expression.Contains "if_not_exists") @>
+        test <@ lenient.Expression.Contains "if_not_exists" @>
+        test <@ not (mapElem.Expression.Contains "if_not_exists") @>
 
     [<Fact>]
     let ``Increment missing or existing non-optional number with defaultArg`` () =

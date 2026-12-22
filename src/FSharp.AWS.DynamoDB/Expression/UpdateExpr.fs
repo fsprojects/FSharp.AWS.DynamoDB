@@ -105,17 +105,33 @@ type UpdateOperations =
 
     member __.IsParametericExpr = __.NParams > 0
 
+/// Empty lists and maps pickle to nothing, but if_not_exists needs an explicit default
+let private tryEmptyValue (pickler: Pickler) =
+    match pickler.PickleType with
+    | PickleType.List -> Some(Value(wrap (AttributeValue(L = ResizeArray()))))
+    | PickleType.Map -> Some(Value(wrap (AttributeValue(M = Dictionary()))))
+    | _ -> None
+
 type SetOperand with
 
-    /// if_not_exists can't omit its default, so empty lists and maps (which otherwise pickle to nothing) are written explicitly
     static member EIfNotExists (pickler: Pickler) (attr: AttributeId) (op: Operand) =
-        match op with
-        | Undefined ->
-            match pickler.PickleType with
-            | PickleType.List -> IfNotExists(attr, Value(wrap (AttributeValue(L = ResizeArray()))))
-            | PickleType.Map -> IfNotExists(attr, Value(wrap (AttributeValue(M = Dictionary()))))
-            | _ -> invalidArg "expr" (sprintf "default value for '%s' has no DynamoDB representation." attr.Name)
+        match op, tryEmptyValue pickler with
+        | Undefined, Some empty -> IfNotExists(attr, empty)
+        | Undefined, None -> invalidArg "expr" (sprintf "default value for '%s' has no DynamoDB representation." attr.Name)
         | _ -> IfNotExists(attr, op)
+
+    /// Reads give a missing property its default value, so arithmetic and appends treat it the same way
+    static member OfDefaultedProperty (rp: PropertyMetadata) (attr: AttributeId) =
+        let pickler = rp.Pickler
+        if rp.NoDefaultValue || pickler.PicklerType = PicklerType.Serialized then
+            Op(Attribute attr)
+        else
+            match pickler.PickleUntyped pickler.DefaultValueUntyped with
+            | Some av -> IfNotExists(attr, Value(wrap av))
+            | None ->
+                match tryEmptyValue pickler with
+                | Some empty -> IfNotExists(attr, empty)
+                | None -> Op(Attribute attr)
 
 type UpdateValue with
 
@@ -291,13 +307,15 @@ let extractUpdateOps (exprs: IntermediateUpdateExprs) =
         | Value av when av.AttributeValue.N <> null -> FIndex(int av.AttributeValue.N)
         | _ -> invalidExpr ()
 
-    let rec extractSetOperand (pickler: Pickler) (expr: Expr) =
+    let rec extractSetOperand (defaulted: bool) (pickler: Pickler) (expr: Expr) =
         match expr with
         | PipeRight e
-        | PipeLeft e -> extractSetOperand pickler e
+        | PipeLeft e -> extractSetOperand defaulted pickler e
         | SpecificCall2 <@ defaultArg @> (None, _, _, [ AttributeGet attr; operand ])
         | SpecificCall2 <@ defaultArg @> (None, _, _, [ OptionSome(AttributeGet attr); operand ]) ->
             SetOperand.EIfNotExists attr.Pickler attr.Id (extractOperand attr.Pickler operand)
+        // Record properties only; a missing map key or list element has no default when read either
+        | AttributeGet(Root(rp, _) | Nested(rp, _) as attr) when defaulted -> SetOperand.OfDefaultedProperty rp attr.Id
         | _ -> Op(extractOperand pickler expr)
 
     let rec extractUpdateValue (pickler: Pickler) (expr: Expr) =
@@ -307,19 +325,19 @@ let extractUpdateOps (exprs: IntermediateUpdateExprs) =
         // Some v pickles as v, so eg Some(defaultArg r.A 0 + 1) can be written as the inner expression
         | OptionSome e when not expr.IsClosed -> extractUpdateValue pickler e
         | SpecificCall2 <@ (+) @> (None, _, _, [ left; right ]) when pickler.PickleType = PickleType.Number ->
-            UpdateValue.EOp_Addition (extractSetOperand pickler left) (extractSetOperand pickler right)
+            UpdateValue.EOp_Addition (extractSetOperand true pickler left) (extractSetOperand true pickler right)
 
         | SpecificCall2 <@ (-) @> (None, _, _, [ left; right ]) when pickler.PickleType = PickleType.Number ->
-            UpdateValue.EOp_Subtraction (extractSetOperand pickler left) (extractSetOperand pickler right)
+            UpdateValue.EOp_Subtraction (extractSetOperand true pickler left) (extractSetOperand true pickler right)
 
         | SpecificCall2 <@ Array.append @> (None, _, _, [ left; right ])
         | SpecificCall2 <@ (@) @> (None, _, _, [ left; right ])
         | SpecificCall2 <@ List.append @> (None, _, _, [ left; right ]) ->
-            UpdateValue.EList_Append (extractSetOperand pickler left) (extractSetOperand pickler right)
+            UpdateValue.EList_Append (extractSetOperand true pickler left) (extractSetOperand true pickler right)
 
-        | ConsList(head, tail) -> UpdateValue.EList_Append (extractSetOperand pickler head) (extractSetOperand pickler tail)
+        | ConsList(head, tail) -> UpdateValue.EList_Append (extractSetOperand true pickler head) (extractSetOperand true pickler tail)
 
-        | _ -> Operand(extractSetOperand pickler expr)
+        | _ -> Operand(extractSetOperand false pickler expr)
 
     let rec extractUpdateOp (parent: QuotedAttribute) (expr: Expr) : UpdateOperation =
         match expr with
