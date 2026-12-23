@@ -56,6 +56,8 @@ type RecordTableInfo =
         Schemata: TableKeySchemata
         /// Key schemata grouped by property name
         PropertySchemata: Map<string, (TableKeySchema * KeyType)[]>
+        /// Property declared as the table's Time To Live attribute
+        TimeToLive: PropertyMetadata option
     }
 
 type PrimaryKeyStructure with
@@ -263,6 +265,14 @@ type RecordTableInfo with
             |> Seq.map (fun (ty, attributes) -> extractKeySchema ty attributes)
             |> Seq.toArray
 
+        let timeToLive =
+            match pickler.Properties |> Array.filter _.ContainsAttribute<TimeToLiveAttribute>() with
+            | [||] -> None
+            | [| rp |] when rp.ContainsAttribute<HashKeyAttribute>() || rp.ContainsAttribute<RangeKeyAttribute>() ->
+                invalidArg (string typeof<'T>) "TimeToLive property cannot be a HashKey or RangeKey."
+            | [| rp |] -> Some rp
+            | _ -> invalidArg (string typeof<'T>) "Cannot specify more than one TimeToLive property."
+
         match primaryKey with
         | None -> "Does not specify a HashKey attribute." |> invalidArg (string typeof<'T>)
         | Some(pkStruct, pkSchema) ->
@@ -287,7 +297,8 @@ type RecordTableInfo with
           PrimaryKeyStructure = pkStruct
           PrimaryKeySchema = pkSchema
           PropertySchemata = propSchema
-          Schemata = TableKeySchemata(schemata) }
+          Schemata = TableKeySchemata(schemata)
+          TimeToLive = timeToLive }
 
     member info.GetPropertySchemata(propName: string) = defaultArg (info.PropertySchemata.TryFind propName) [||]
 

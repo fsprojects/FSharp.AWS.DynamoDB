@@ -8,6 +8,8 @@
 * Fixed expressions on map keys or nested fields containing special characters (eg `.` or `:`) or DynamoDB reserved words [#63](https://github.com/fsprojects/FSharp.AWS.DynamoDB/issues/63)
 * Added support for `defaultArg` within update arithmetic and list appends, eg `{ r with Count = Some(defaultArg r.Count 0L + 1L) }` becomes `SET #Count = if_not_exists(#Count, :0) + :1` [#56](https://github.com/fsprojects/FSharp.AWS.DynamoDB/pull/56)
 * **Breaking** Arithmetic and list appends in update expressions now treat a missing non-optional attribute as its default value (eg `r.Count + 1L` on a missing `Count` gives `1L`); mark the property `[<NoDefaultValue>]` to keep DynamoDB's strict behaviour
+* Added `TimeToLive` attribute for declaring a table's Time To Live property; `DateTimeOffset` values are stored as epoch seconds, and tables are configured by `VerifyOrCreateTableAsync` [#35](https://github.com/fsprojects/FSharp.AWS.DynamoDB/issues/35)
+* As part of the above, `DateTimeOffset` properties now also read values stored as epoch seconds
 
 ### 0.13.2-beta
 * Bump AWS DynamoDbv2 version to avoid [this data corruption bug](https://github.com/aws/aws-sdk-net/issues/4502) (thanks @njlr) [#89](https://github.com/fsprojects/FSharp.AWS.DynamoDB/pull/89)

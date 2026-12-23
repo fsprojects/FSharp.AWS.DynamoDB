@@ -1,4 +1,4 @@
-# FSharp.AWS.DynamoDB
+﻿# FSharp.AWS.DynamoDB
 
 ![](https://github.com/fsprojects/FSharp.AWS.DynamoDB/workflows/Build/badge.svg) [![NuGet Badge](https://img.shields.io/nuget/vpre/FSharp.AWS.DynamoDB)](https://www.nuget.org/packages/FSharp.AWS.DynamoDB)
 
@@ -211,6 +211,31 @@ match firstPage.ContinuationToken with
 | None -> ()
 ```
 The token is not encrypted; key values it contains can be extracted by client code.
+
+## Time To Live
+
+Mark a property with `TimeToLive` to have DynamoDB delete items some time after it passes:
+```fsharp
+type Session =
+    { [<HashKey>]
+      Id: string
+      [<TimeToLive>]
+      Expires: DateTimeOffset option }
+```
+The property must be a top-level `DateTimeOffset`, `int64` (epoch seconds) or an option of either; `None` means the item never expires.
+`DateTimeOffset` values are stored as epoch seconds, so they are read back truncated to the second and in UTC.
+Values previously stored as strings are still read, so `TimeToLive` can be added to or removed from an existing property,
+although items only expire once rewritten with the new representation.
+
+`VerifyOrCreateTableAsync` enables Time To Live on the table if it is disabled, and `VerifyTableAsync` checks it is enabled on the right attribute.
+These checks only run for records with a `TimeToLive` property, and need the `dynamodb:DescribeTimeToLive` and `dynamodb:UpdateTimeToLive` permissions.
+
+DynamoDB deletes expired items in the background, typically within a few days, so reads may still return them - you can add a filter if needed.
+Comparisons on a missing attribute are false, so include the `None` case if you need to return items that never expire:
+```fsharp
+let now = DateTimeOffset.UtcNow
+table.ScanAsync(filterCondition = <@ fun s -> s.Expires = None || s.Expires > Some now @>)
+```
 
 ## Notes on value representation
 

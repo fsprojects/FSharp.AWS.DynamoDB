@@ -92,6 +92,13 @@ type CustomNameAttribute(name: string) =
 type NoDefaultValueAttribute() =
     inherit Attribute()
 
+/// Declares the property as the table's Time To Live attribute; items are deleted by DynamoDB some time after it passes.
+/// Must be a top-level DateTimeOffset, int64 (epoch seconds) or an option of either. DateTimeOffset values are
+/// stored as epoch seconds (losing sub-second precision and offset), and values stored as ISO strings are still read.
+[<Sealed; AttributeUsage(AttributeTargets.Property, AllowMultiple = false)>]
+type TimeToLiveAttribute() =
+    inherit Attribute()
+
 /// Declares that the given property should be serialized using the given
 /// Serialization/Deserialization methods before being uploaded to the table.
 type internal IPropertySerializer =

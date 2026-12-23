@@ -13,6 +13,7 @@
     <Compile Include="SparseGSITests.fs" />
     <Compile Include="PaginationTests.fs" />
     <Compile Include="StreamingTests.fs" />
+    <Compile Include="TimeToLiveTests.fs" />
     <Compile Include="DiagnosticsTests.fs" />
     <Compile Include="DynamoUtilsTests.fs" />
   </ItemGroup>

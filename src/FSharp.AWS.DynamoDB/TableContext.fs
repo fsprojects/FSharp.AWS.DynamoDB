@@ -193,12 +193,44 @@ module internal Provisioning =
         let validate = validateDescription (tableName, template)
         checkOrCreate (client, tableName) validate maybeMakeCreateRequest ct
 
-    let verifyOrCreate (client, tableName, template) throughput streaming customize (ct: CancellationToken) : Task<TableDescription> =
-        let generateCreateRequest () = CreateTableRequest.create (tableName, template) throughput streaming customize
-        run (client, tableName, template) (Some generateCreateRequest) ct
+    // TTL is configured separately from the table, and only checked when the record declares it so no extra IAM permissions are otherwise needed
+    let private ensureTimeToLive (client: IAmazonDynamoDB, tableName, template: RecordTemplate<'TRecord>) enableIfDisabled (ct: CancellationToken) = task {
+        match template.TimeToLiveAttributeName with
+        | None -> ()
+        | Some attributeName ->
+            let! response = client.DescribeTimeToLiveAsync(DescribeTimeToLiveRequest(TableName = tableName), ct)
+            let desc = response.TimeToLiveDescription
+            let status = desc.TimeToLiveStatus
+            let isConfigured =
+                desc.AttributeName = attributeName && (status = TimeToLiveStatus.ENABLED || status = TimeToLiveStatus.ENABLING)
+            if isConfigured then
+                ()
+            elif enableIfDisabled && status = TimeToLiveStatus.DISABLED then
+                let spec = TimeToLiveSpecification(AttributeName = attributeName, Enabled = true)
+                let! _ = client.UpdateTimeToLiveAsync(UpdateTimeToLiveRequest(TableName = tableName, TimeToLiveSpecification = spec), ct)
+                ()
+            else
+                sprintf
+                    "table '%s' has Time To Live %O on attribute '%s', but record '%O' expects it enabled on '%s'."
+                    tableName
+                    status
+                    desc.AttributeName
+                    typeof<'TRecord>
+                    attributeName
+                |> invalidOp
+    }
 
-    let validateOnly (client, tableName, template) (ct: CancellationToken) : Task<unit> =
-        run (client, tableName, template) None ct |> Task.Ignore
+    let verifyOrCreate (client, tableName, template) throughput streaming customize (ct: CancellationToken) : Task<TableDescription> = task {
+        let generateCreateRequest () = CreateTableRequest.create (tableName, template) throughput streaming customize
+        let! desc = run (client, tableName, template) (Some generateCreateRequest) ct
+        do! ensureTimeToLive (client, tableName, template) true ct
+        return desc
+    }
+
+    let validateOnly (client, tableName, template) (ct: CancellationToken) : Task<unit> = task {
+        let! _ = run (client, tableName, template) None ct
+        do! ensureTimeToLive (client, tableName, template) false ct
+    }
 
 /// Scan/query limit type (internal only)
 type private LimitType =
@@ -620,6 +652,8 @@ type TableContext<'TRecord> internal (client: IAmazonDynamoDB, tableName: string
     member _.GlobalSecondaryIndices = template.GlobalSecondaryIndices
     /// Local Secondary indices specified by the table
     member _.LocalSecondaryIndices = template.LocalSecondaryIndices
+    /// Name of the attribute declared as the table's Time To Live, if any
+    member _.TimeToLiveAttributeName = template.TimeToLiveAttributeName
     /// Record-induced table template
     member _.Template = template
 

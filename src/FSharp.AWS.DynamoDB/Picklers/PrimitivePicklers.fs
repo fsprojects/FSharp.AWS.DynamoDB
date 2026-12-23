@@ -1,4 +1,4 @@
-[<AutoOpen>]
+﻿[<AutoOpen>]
 module internal FSharp.AWS.DynamoDB.PrimitivePicklers
 
 open System
@@ -165,6 +165,10 @@ type GuidPickler() =
     override _.Parse s = Guid.Parse s
     override _.UnParse g = string g
 
+// Epoch seconds may be written with a fractional part by other tools, so parse as decimal and truncate
+let private ofEpochSeconds (n: string) =
+    DateTimeOffset.FromUnixTimeSeconds(int64 (Decimal.Parse(n, NumberStyles.Float, CultureInfo.InvariantCulture)))
+
 type DateTimeOffsetPickler() =
     inherit StringRepresentablePickler<DateTimeOffset>()
     static let isoFormat = "yyyy-MM-dd\THH:mm:ss.fffffffzzz"
@@ -180,7 +184,30 @@ type DateTimeOffsetPickler() =
     override _.UnParse d = unparse d
 
     override _.Pickle d = AttributeValue(unparse d) |> Some
-    override _.UnPickle a = if a.IsSSet then parse a.S else invalidCast a
+    // Also reads epoch seconds, so removing TimeToLive from a property doesn't break existing items
+    override _.UnPickle a =
+        if a.IsSSet then parse a.S
+        elif a.IsNSet then ofEpochSeconds a.N
+        else invalidCast a
+
+/// TimeToLive representation of DateTimeOffset as epoch seconds
+type EpochSecondsPickler() =
+    inherit NumRepresentablePickler<DateTimeOffset>()
+
+    override _.PickleType = PickleType.Number
+    override _.PicklerType = PicklerType.Value
+    override _.IsComparable = true
+
+    override _.DefaultValue = DateTimeOffset()
+    override _.Parse s = ofEpochSeconds s
+    override _.UnParse d = string (d.ToUnixTimeSeconds())
+
+    override _.Pickle d = AttributeValue(N = string (d.ToUnixTimeSeconds())) |> Some
+    // Also reads ISO strings, so adding TimeToLive to an existing property doesn't break existing items
+    override _.UnPickle a =
+        if a.IsNSet then ofEpochSeconds a.N
+        elif a.IsSSet then DateTimeOffset.Parse a.S
+        else invalidCast a
 
 
 type TimeSpanPickler() =
@@ -269,6 +296,17 @@ let mkStringRepresentationPickler (resolver: IPicklerResolver) (prop: PropertyIn
                     else
                         new StringRepresentationPickler<'T>(tp) :> Pickler
                 | _ -> invalidArg prop.Name "property type cannot be represented as string." }
+
+let mkTimeToLivePickler (resolver: IPicklerResolver) (prop: PropertyInfo) : Pickler =
+    let t = prop.PropertyType
+    if t = typeof<DateTimeOffset> then
+        EpochSecondsPickler() :> _
+    elif t = typeof<DateTimeOffset option> then
+        OptionPickler(EpochSecondsPickler()) :> _
+    elif t = typeof<int64> || t = typeof<int64 option> then
+        resolver.Resolve t
+    else
+        invalidArg prop.Name "TimeToLive property must be DateTimeOffset, int64 or an option of either."
 
 type SerializerAttributePickler<'T>(serializer: IPropertySerializer, resolver: IPicklerResolver) =
     inherit Pickler<'T>()

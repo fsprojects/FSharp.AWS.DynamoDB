@@ -44,6 +44,9 @@ type RecordTemplate<'TRecord> internal () =
             | LocalSecondaryIndex _ -> true
             | _ -> false)
 
+    /// Name of the attribute declared as the table's Time To Live, if any
+    member _.TimeToLiveAttributeName: string option = recordInfo.TimeToLive |> Option.map _.Name
+
     /// Gets the constant HashKey if specified by the record implementation
     member _.ConstantHashKey: obj option =
         match recordInfo.PrimaryKeyStructure with

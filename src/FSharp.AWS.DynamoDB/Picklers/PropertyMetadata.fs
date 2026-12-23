@@ -30,16 +30,22 @@ type PropertyMetadata =
 
     static member FromPropertyInfo (resolver: IPicklerResolver) (attrId: int) (prop: PropertyInfo) =
         let attributes = prop.GetAttributes()
+        let serializer =
+            attributes
+            |> Seq.tryPick (fun a ->
+                match box a with
+                | :? IPropertySerializer as ps -> Some ps
+                | _ -> None)
+        let isStringRepresentation = attributes |> containsAttribute<StringRepresentationAttribute>
+        let isTimeToLive = attributes |> containsAttribute<TimeToLiveAttribute>
+        if isTimeToLive && (serializer.IsSome || isStringRepresentation) then
+            invalidArg prop.Name "TimeToLive cannot be combined with a custom serializer or StringRepresentation."
+
         let pickler =
-            match
-                attributes
-                |> Seq.tryPick (fun a ->
-                    match box a with
-                    | :? IPropertySerializer as ps -> Some ps
-                    | _ -> None)
-            with
+            match serializer with
             | Some serializer -> mkSerializerAttributePickler resolver serializer prop.PropertyType
-            | None when attributes |> containsAttribute<StringRepresentationAttribute> -> mkStringRepresentationPickler resolver prop
+            | None when isStringRepresentation -> mkStringRepresentationPickler resolver prop
+            | None when isTimeToLive -> mkTimeToLivePickler resolver prop
             | None -> resolver.Resolve prop.PropertyType
 
         let name =
