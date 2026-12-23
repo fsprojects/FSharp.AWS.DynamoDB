@@ -2,23 +2,19 @@
   "version": 1,
   "isRoot": true,
   "tools": {
-    "paket": {
-      "version": "9.0.2",
-      "commands": [
-        "paket"
-      ]
-    },
     "fantomas": {
       "version": "6.2.3",
       "commands": [
         "fantomas"
-      ]
+      ],
+      "rollForward": false
     },
     "sleet": {
       "version": "6.5.13",
       "commands": [
         "sleet"
-      ]
+      ],
+      "rollForward": false
     }
   }
 }

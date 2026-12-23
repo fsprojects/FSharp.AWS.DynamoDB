@@ -1,0 +1,75 @@
+name: Publish
+
+on:
+  push:
+    tags: ["*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+
+    services:
+      dynamodb-local:
+        image: amazon/dynamodb-local
+        ports:
+          - 8000:8000
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check tag is on master
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::Tag $GITHUB_REF_NAME is not on master"
+            exit 1
+          fi
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.x"
+      - name: Check tag matches release notes
+        run: |
+          version=$(head -1 RELEASE_NOTES.md | sed 's/^### //')
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match RELEASE_NOTES.md version $version"
+            exit 1
+          fi
+      - name: Build, test and pack
+        run: dotnet fsi build.fsx -t Pack
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: out/*.nupkg
+
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # NuGet trusted publishing (OIDC)
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: out
+      - name: NuGet login
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: SamRitchie
+      - name: Push to nuget.org
+        run: dotnet nuget push "out/*.nupkg" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Notes are the top section of RELEASE_NOTES.md
+          awk '/^### /{n++; next} n==1' RELEASE_NOTES.md > notes.md
+          prerelease=$([[ "$GITHUB_REF_NAME" == *-* ]] && echo "--prerelease" || true)
+          gh release create "$GITHUB_REF_NAME" out/*.nupkg --title "$GITHUB_REF_NAME" --notes-file notes.md $prerelease

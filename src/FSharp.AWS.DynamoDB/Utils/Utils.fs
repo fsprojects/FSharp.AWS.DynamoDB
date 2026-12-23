@@ -15,6 +15,10 @@ module internal Utils =
 
     let inline rlist (ts: seq<'T>) = ResizeArray<_>(ts)
 
+    // Calling members directly on a Nullable returned by a property forces a defensive copy (FS0052); a parameter doesn't
+    let inline isTrue (n: Nullable<bool>) = n.GetValueOrDefault false
+    let inline hasValue (n: Nullable<'T>) = n.HasValue
+
     let inline keyVal k v = KeyValuePair<_, _>(k, v)
 
     let inline cdict (kvs: seq<KeyValuePair<'K, 'V>>) =
@@ -132,28 +136,6 @@ module internal Utils =
         member e.IsClosed = e.GetFreeVars() |> Seq.isEmpty
         member e.Substitute(v: Var, sub: Expr) = e.Substitute(fun w -> if v = w then Some sub else None)
 
-    type Environment with
-
-        /// <summary>
-        ///     Resolves an environment variable from the local machine.
-        ///     Variables are resolved using the following target order:
-        ///     Process, User and finally, Machine.
-        /// </summary>
-        /// <param name="variableName">Environment variable name.</param>
-        static member ResolveEnvironmentVariable(variableName: string) =
-            let aux found target =
-                if String.IsNullOrWhiteSpace found then
-                    Environment.GetEnvironmentVariable(variableName, target)
-                else
-                    found
-
-            Array.fold
-                aux
-                null
-                [| EnvironmentVariableTarget.Process
-                   EnvironmentVariableTarget.User
-                   EnvironmentVariableTarget.Machine |]
-
     /// Variations of DerivedPatterns.SpecificCall which correctly
     /// recognizes methods of generic types
     /// See also https://github.com/fsharp/fsharp/issues/546
@@ -240,57 +222,29 @@ module internal Utils =
                 None
         | _ -> None
 
-    type Async with
-
-        /// Raise an exception
-        static member Raise e = Async.FromContinuations(fun (_, ec, _) -> ec e)
-
-        (* Direct copies of canonical implementation at http://www.fssnip.net/7Rc/title/AsyncAwaitTaskCorrect
-           pending that being officially packaged somewhere or integrated into FSharp.Core https://github.com/fsharp/fslang-suggestions/issues/840 *)
+    type Task with
 
         /// <summary>
-        ///     Gets the result of given task so that in the event of exception
-        ///     the actual user exception is raised as opposed to being wrapped
-        ///     in a System.AggregateException.
+        ///   Ignores the result of the given task, returning a `Task<unit>`.
         /// </summary>
-        /// <param name="task">Task to be awaited.</param>
-        [<System.Diagnostics.DebuggerStepThrough>]
-        static member AwaitTaskCorrect(task: Task<'T>) : Async<'T> =
-            Async.FromContinuations(fun (sc, ec, _cc) ->
-                task.ContinueWith(fun (t: Task<'T>) ->
-                    if t.IsFaulted then
-                        let e = t.Exception
-                        if e.InnerExceptions.Count = 1 then
-                            ec e.InnerExceptions[0]
-                        else
-                            ec e
-                    elif t.IsCanceled then
-                        ec (TaskCanceledException())
-                    else
-                        sc t.Result)
-                |> ignore)
+        static member Ignore(t: Task<'T>) = task {
+            let! _ = t
+            return ()
+        }
 
         /// <summary>
-        ///     Gets the result of given task so that in the event of exception
-        ///     the actual user exception is raised as opposed to being wrapped
-        ///     in a System.AggregateException.
+        ///   Synchronously runs the given task, unwrapping AggregateException if possible.
         /// </summary>
-        /// <param name="task">Task to be awaited.</param>
-        [<System.Diagnostics.DebuggerStepThrough>]
-        static member AwaitTaskCorrect(task: Task) : Async<unit> =
-            Async.FromContinuations(fun (sc, ec, _cc) ->
-                task.ContinueWith(fun (task: Task) ->
-                    if task.IsFaulted then
-                        let e = task.Exception
-                        if e.InnerExceptions.Count = 1 then
-                            ec e.InnerExceptions[0]
-                        else
-                            ec e
-                    elif task.IsCanceled then
-                        ec (TaskCanceledException())
-                    else
-                        sc ())
-                |> ignore)
+        static member RunSynchronously(t: Task<'T>) : 'T =
+            try
+                t.Wait()
+                t.Result
+            with :? AggregateException as aggEx ->
+                if aggEx.InnerExceptions.Count = 1 then
+                    raise aggEx.InnerExceptions[0]
+                else
+                    raise aggEx
+
 
     [<RequireQualifiedAccess>]
     module Seq =
@@ -301,13 +255,6 @@ module internal Utils =
                         yield (t, s)
         }
 
-    /// Gets the home path for the current user
-    let getHomePath () =
-        match Environment.OSVersion.Platform with
-        | PlatformID.Unix
-        | PlatformID.MacOSX -> Environment.GetEnvironmentVariable "HOME"
-        | _ -> Environment.ExpandEnvironmentVariables "%HOMEDRIVE%%HOMEPATH%"
-
     [<RequireQualifiedAccess>]
     module ResizeArray =
         let mapToArray f (list: ResizeArray<_>) =
@@ -315,3 +262,93 @@ module internal Utils =
             for i in 0 .. list.Count - 1 do
                 newList.[i] <- f list.[i]
             newList
+
+    [<RequireQualifiedAccess>]
+    module AsyncEnumerable =
+        open System.Threading
+
+        /// Fetches a page given the continuation key and remaining item limit, returning its items and the next key
+        type internal FetchPage<'Key, 'T> = 'Key option -> int option -> CancellationToken -> Task<'T[] * 'Key option>
+
+        type private Cursor<'Key> =
+            | Start
+            | Next of 'Key
+            | Done
+
+        type private PageEnumerator<'Key, 'T>(fetch: FetchPage<'Key, 'T>, limit: int option, ct: CancellationToken, onDispose: unit -> unit) =
+            let mutable items = Seq.empty<'T>.GetEnumerator()
+            let mutable cursor = Start
+            let mutable remaining = limit
+
+            // ValueNone means the current page is exhausted and another must be fetched
+            let tryNext () =
+                ct.ThrowIfCancellationRequested()
+                if items.MoveNext() then
+                    ValueSome true
+                else
+                    match cursor with
+                    | Done -> ValueSome false
+                    | _ -> ValueNone
+
+            // Loops past empty pages, which DynamoDB returns when a filter excludes every evaluated item
+            let fetchNext () = task {
+                let mutable result = ValueNone
+                while result.IsNone do
+                    let start =
+                        match cursor with
+                        | Next key -> Some key
+                        | _ -> None
+                    let! page, next = fetch start remaining ct
+                    // Fetch is asked for at most the remaining count, but truncate so the limit never relies on it
+                    let page =
+                        match remaining with
+                        | Some r when page.Length > r -> Array.truncate r page
+                        | _ -> page
+                    remaining <- remaining |> Option.map (fun r -> r - page.Length)
+                    cursor <-
+                        match next with
+                        | Some key when remaining <> Some 0 -> Next key
+                        | _ -> Done
+                    items <- (page :> seq<'T>).GetEnumerator()
+                    result <- tryNext ()
+                return result.Value
+            }
+
+            interface IAsyncEnumerator<'T> with
+                member _.Current = items.Current
+                // Items already buffered complete synchronously, so only page fetches allocate a Task
+                member _.MoveNextAsync() =
+                    match tryNext () with
+                    | ValueSome r -> ValueTask<bool> r
+                    | ValueNone -> ValueTask<bool>(fetchNext ())
+                member _.DisposeAsync() =
+                    onDispose ()
+                    ValueTask()
+
+        /// Lazily follows pages until there is no continuation key or the item limit is reached.
+        /// Each enumeration starts again from the first page.
+        let ofPages (limit: int option) (ct: CancellationToken) (fetch: FetchPage<'Key, 'T>) : IAsyncEnumerable<'T> =
+            { new IAsyncEnumerable<'T> with
+                member _.GetAsyncEnumerator(enumeratorCt) =
+                    // Honour both the method's token and one supplied when enumerating (eg via WithCancellation)
+                    if not enumeratorCt.CanBeCanceled || enumeratorCt = ct then
+                        new PageEnumerator<_, _>(fetch, limit, ct, ignore)
+                    elif not ct.CanBeCanceled then
+                        new PageEnumerator<_, _>(fetch, limit, enumeratorCt, ignore)
+                    else
+                        let linked = CancellationTokenSource.CreateLinkedTokenSource(ct, enumeratorCt)
+                        new PageEnumerator<_, _>(fetch, limit, linked.Token, linked.Dispose) }
+
+        /// Materialises a stream; only for enumerators that dispose synchronously, such as those from ofPages
+        let toArrayAsync (source: IAsyncEnumerable<'T>) : Task<'T[]> = task {
+            let results = ResizeArray<'T>()
+            let e = source.GetAsyncEnumerator()
+            try
+                let mutable more = true
+                while more do
+                    let! hasNext = e.MoveNextAsync()
+                    if hasNext then results.Add e.Current else more <- false
+            finally
+                e.DisposeAsync() |> ignore
+            return results.ToArray()
+        }

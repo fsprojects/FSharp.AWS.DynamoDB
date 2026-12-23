@@ -92,6 +92,13 @@ type CustomNameAttribute(name: string) =
 type NoDefaultValueAttribute() =
     inherit Attribute()
 
+/// Declares the property as the table's Time To Live attribute; items are deleted by DynamoDB some time after it passes.
+/// Must be a top-level DateTimeOffset, int64 (epoch seconds) or an option of either. DateTimeOffset values are
+/// stored as epoch seconds (losing sub-second precision and offset), and values stored as ISO strings are still read.
+[<Sealed; AttributeUsage(AttributeTargets.Property, AllowMultiple = false)>]
+type TimeToLiveAttribute() =
+    inherit Attribute()
+
 /// Declares that the given property should be serialized using the given
 /// Serialization/Deserialization methods before being uploaded to the table.
 type internal IPropertySerializer =
@@ -115,6 +122,7 @@ type PropertySerializerAttribute<'PickleType>() =
         member x.Deserialize pickle = x.Deserialize(pickle :?> 'PickleType)
 
 /// Metadata on a table key attribute
+[<NoComparison>]
 type KeyAttributeSchema = { AttributeName: string; KeyType: ScalarAttributeType }
 
 /// Identifies type of DynamoDB table key schema
@@ -130,6 +138,7 @@ type KeySchemaType =
         | PrimaryKey -> None
 
 /// DynamoDB table key schema description
+[<NoComparison>]
 type TableKeySchema =
     { HashKey: KeyAttributeSchema
       RangeKey: KeyAttributeSchema option
@@ -177,47 +186,11 @@ type TableKey private (hashKey: obj, rangeKey: obj) =
             nullArg (nameof hashKey)
         TableKey(hashKey, rangeKey)
 
-/// Query (start/last evaluated) key identifier
-[<Struct; CustomEquality; NoComparison; StructuredFormatDisplay("{Format}")>]
-type IndexKey private (hashKey: obj, rangeKey: obj, primaryKey: TableKey) =
-    member _.HashKey = hashKey
-    member _.RangeKey = rangeKey
-    member _.IsRangeKeySpecified = rangeKey <> null
-    member _.PrimaryKey = primaryKey
-    member private _.Format =
-        match (hashKey, rangeKey) with
-        | null, null -> sprintf "{ Primary = %A }" primaryKey
-        | hk, null -> sprintf "{ HashKey = %A ; Primary = %A }" hk primaryKey
-        | hk, rk -> sprintf "{ HashKey = %A ; RangeKey = %A ; Primary = %A }" hk rk primaryKey
-
-    override x.ToString() = x.Format
-
-    override _.Equals o =
-        match o with
-        | :? IndexKey as qk' -> hashKey = qk'.HashKey && rangeKey = qk'.RangeKey && primaryKey = qk'.PrimaryKey
-        | _ -> false
-
-    override _.GetHashCode() = hash3 hashKey rangeKey primaryKey
-
-    /// Defines an index key using provided HashKey and primary TableKey
-    static member Hash<'HashKey>(hashKey: 'HashKey, primaryKey: TableKey) =
-        if obj.ReferenceEquals(hashKey, null) then
-            nullArg (nameof hashKey)
-        IndexKey(hashKey, null, primaryKey)
-
-    /// Defines an index key using combined HashKey, RangeKey and primary TableKey
-    static member Combined<'HashKey, 'RangeKey>(hashKey: 'HashKey, rangeKey: 'RangeKey, primaryKey: TableKey) =
-        if obj.ReferenceEquals(hashKey, null) then
-            nullArg (nameof hashKey)
-        IndexKey(hashKey, rangeKey, primaryKey)
-
-    // Defines an index key using just the primary TableKey
-    static member Primary(primaryKey: TableKey) = IndexKey(null, null, primaryKey)
-
 /// Pagination result type
-type PaginatedResult<'TRecord, 'Key> =
+type PaginatedResult<'TRecord> =
     { Records: 'TRecord[]
-      LastEvaluatedKey: 'Key option }
+      /// Opaque token to pass to the next paginated call to continue from this page; None when there are no more pages
+      ContinuationToken: string option }
 
     interface System.Collections.IEnumerable with
         member x.GetEnumerator() = x.Records.GetEnumerator()

@@ -1,6 +1,6 @@
-# FSharp.AWS.DynamoDB
+﻿# FSharp.AWS.DynamoDB
 
-![](https://github.com/fsprojects/FSharp.AWS.DynamoDB/workflows/Build/badge.svg) [![NuGet Badge](https://buildstats.info/nuget/FSharp.AWS.DynamoDB?includePreReleases=true)](https://www.nuget.org/packages/FSharp.AWS.DynamoDB)
+![](https://github.com/fsprojects/FSharp.AWS.DynamoDB/workflows/Build/badge.svg) [![NuGet Badge](https://img.shields.io/nuget/vpre/FSharp.AWS.DynamoDB)](https://www.nuget.org/packages/FSharp.AWS.DynamoDB)
 
 `FSharp.AWS.DynamoDB` is an F# wrapper over the standard `AWSSDK.DynamoDBv2` library that
 represents Table Items as F# records, enabling one to perform updates, queries and scans
@@ -52,6 +52,19 @@ let qResults = table.Query(keyCondition = <@ fun r -> r.ProcessId = 0 @>,
                            filterCondition = <@ fun r -> r.Name = "test" @>)
                             
 let sResults = table.Scan <@ fun r -> r.Started.Value >= DateTimeOffset.Now - TimeSpan.FromMinutes 1.  @>
+```
+
+`QueryAsync` and `ScanAsync` (and their `Projected` variants) return an `IAsyncEnumerable`, requesting pages lazily as the results are enumerated.
+Enumerating the same stream again re-runs the request. Use [FSharp.Control.TaskSeq](https://github.com/fsprojects/FSharp.Control.TaskSeq) to consume them:
+
+```fsharp
+open FSharp.Control
+
+task {
+    // Items are processed as each page arrives; for bounded results, collect them with TaskSeq.toArrayAsync
+    for item in table.ScanAsync(<@ fun r -> Option.isSome r.Started @>) do
+        printfn "%s" item.Name
+}
 ```
 
 Values can be updated using quoted update expressions:
@@ -191,15 +204,37 @@ Pagination is supported on both scans & queries:
 ```fsharp
 let firstPage = table.ScanPaginated(limit = 100)
 printfn "First 100 results = %A" firstPage.Records
-match firstPage.LastEvaluatedKey with
-| Some key ->
-    let nextPage = table.ScanPaginated(limit = 100, exclusiveStartKey = key)
+match firstPage.ContinuationToken with
+| Some token ->
+    let nextPage = table.ScanPaginated(limit = 100, continuationToken = token)
+    printfn "Next 100 results = %A" nextPage.Records
+| None -> ()
 ```
-Note that the `exclusiveStartKey` on paginated queries must include both the table key fields and the index fields (if querying an LSI or GSI).
-This is accomplished via the `IndexKey` type - if constructing manually (eg deserialising a start key from an API call):
+The token is not encrypted; key values it contains can be extracted by client code.
+
+## Time To Live
+
+Mark a property with `TimeToLive` to have DynamoDB delete items some time after it passes:
 ```fsharp
-let startKey = IndexKey.Combined(gsiHashValue, gsiRangeValue, TableKey.Hash(primaryKey))
-let page = table.QueryPaginated(<@ fun t -> t.GsiHash = gsiHashValue @>, limit = 100, exclusiveStartKey = startKey)
+type Session =
+    { [<HashKey>]
+      Id: string
+      [<TimeToLive>]
+      Expires: DateTimeOffset option }
+```
+The property must be a top-level `DateTimeOffset`, `int64` (epoch seconds) or an option of either; `None` means the item never expires.
+`DateTimeOffset` values are stored as epoch seconds, so they are read back truncated to the second and in UTC.
+Values previously stored as strings are still read, so `TimeToLive` can be added to or removed from an existing property,
+although items only expire once rewritten with the new representation.
+
+`VerifyOrCreateTableAsync` enables Time To Live on the table if it is disabled, and `VerifyTableAsync` checks it is enabled on the right attribute.
+These checks only run for records with a `TimeToLive` property, and need the `dynamodb:DescribeTimeToLive` and `dynamodb:UpdateTimeToLive` permissions.
+
+DynamoDB deletes expired items in the background, typically within a few days, so reads may still return them - you can add a filter if needed.
+Comparisons on a missing attribute are false, so include the `None` case if you need to return items that never expire:
+```fsharp
+let now = DateTimeOffset.UtcNow
+table.ScanAsync(filterCondition = <@ fun s -> s.Expires = None || s.Expires > Some now @>)
 ```
 
 ## Notes on value representation
@@ -295,19 +330,33 @@ on individual operations.
 
 ## Observability
 
-Critical to any production deployment is to ensure that you have good insight into the costs your application is incurring at runtime.
+Tracing is provided by the AWS SDK's own OpenTelemetry instrumentation (`OpenTelemetry.Instrumentation.AWS`). The SDK doesn’t provide consumed capacity metrics, so these are published by this library as a custom histogram `aws.dynamodb.consumed_capacity`.
 
-A hook is provided so metrics can be published via your preferred Observability provider. For example, using [Prometheus.NET](https://github.com/prometheus-net/prometheus-net):
+The histogram is tagged with:
+
+- `db.collection.name`: the table
+- `db.operation.name`: the DynamoDB operation (eg `GetItem`)
+- `aws.dynamodb.capacity_type`: `read` or `write`
+
+Bucket boundaries default to powers of 2 from 0.5 to 1024 capacity units, which can be overridden with an OpenTelemetry view.
+
+OpenTelemetry can be configured using:
 
 ```fsharp
-let dbCounter = Prometheus.Metrics.CreateCounter("aws_dynamodb_requests_total", "Count of all DynamoDB requests", "table", "operation")
-let processMetrics (m : RequestMetrics) =
-    dbCounter.WithLabels(m.TableName, string m.Operation).Inc()
-let table = TableContext<WorkItemInfo>(client, tableName = "workItems", metricsCollector = processMetrics)
+services
+    .AddOpenTelemetry()
+    .WithMetrics(fun metrics ->
+        metrics
+            .AddMeter("FSharp.AWS.DynamoDB") // For the consumed_capacity histoigram
+            .AddOtlpExporter(fun options -> options.Endpoint <- Uri "http://your-otlp-endpoint:4317")
+        |> ignore)
+    .WithTracing(fun tracing ->
+        tracing
+            .AddAWSInstrumentation() // Adds spans for each DynamoDB call
+            .AddOtlpExporter(fun options -> options.Endpoint <- Uri "http://your-otlp-endpoint:4317")
+        |> ignore)
+|> ignore
 ```
-
-If `metricsCollector` is supplied, the requests will set `ReturnConsumedCapacity` to `ReturnConsumedCapacity.INDEX` 
-and the `RequestMetrics` parameter will contain a list of `ConsumedCapacity` objects returned from the DynamoDB operations.
 
 ## Read consistency
 

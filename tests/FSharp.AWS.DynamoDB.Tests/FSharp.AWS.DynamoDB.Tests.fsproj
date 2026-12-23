@@ -1,9 +1,8 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
   </PropertyGroup>
   <ItemGroup>
-    <None Include="paket.references" />
     <Compile Include="Utils.fs" />
     <Compile Include="RecordGenerationTests.fs" />
     <Compile Include="SimpleTableOperationTests.fs" />
@@ -13,11 +12,18 @@
     <Compile Include="MultipleKeyAttributeTests.fs" />
     <Compile Include="SparseGSITests.fs" />
     <Compile Include="PaginationTests.fs" />
-    <Compile Include="MetricsCollectorTests.fs" />
+    <Compile Include="StreamingTests.fs" />
+    <Compile Include="TimeToLiveTests.fs" />
+    <Compile Include="DiagnosticsTests.fs" />
     <Compile Include="DynamoUtilsTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\FSharp.AWS.DynamoDB\FSharp.AWS.DynamoDB.fsproj" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.Testing" />
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="FsCheck" />
+    <PackageReference Include="FSharp.Control.TaskSeq" />
   </ItemGroup>
-  <Import Project="..\..\.paket\Paket.Restore.targets" />
 </Project>

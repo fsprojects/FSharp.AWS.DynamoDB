@@ -5,6 +5,7 @@ open System.IO
 open System.Collections.Generic
 
 open FsCheck
+open FsCheck.FSharp
 open Swensen.Unquote
 open Xunit
 
@@ -16,6 +17,7 @@ open Amazon.Runtime
 
 [<AutoOpen>]
 module Utils =
+    open System.Threading.Tasks
 
     let guid () = Guid.NewGuid().ToString("N")
 
@@ -42,9 +44,31 @@ module Utils =
         |> Async.RunSynchronously
         |> ignore
 
+    let raisesAsync<'t, 'a when 'a :> exn> (f: unit -> Task<'t>) = task {
+        try
+            let! _ = f ()
+            failwithf "Expected exception of type %s but no exception was thrown" typeof<'a>.FullName
+        with ex ->
+            if ex.GetType() <> typeof<'a> then
+                failwithf "Expected exception of type %s but got exception of type %s" typeof<'a>.FullName (ex.GetType().FullName)
+    }
+
+    let inline raisesAsyncWith<'t, 'a when 'a :> exn> (f: unit -> Task<'t>) (c: 'a -> bool) = task {
+        try
+            let! _ = f ()
+            failwithf "Expected exception of type %s but no exception was thrown" typeof<'a>.FullName
+        with
+        | :? 'a as ex ->
+            if not (c ex) then
+                failwithf "Exception of type %s did not satisfy the condition" typeof<'a>.FullName
+        | ex -> failwithf "Expected exception of type %s but got exception of type %s" typeof<'a>.FullName (ex.GetType().FullName)
+    }
+
+
     type FsCheckGenerators =
         static member MemoryStream =
-            Arb.generate<byte[] option>
+            ArbMap.defaults
+            |> ArbMap.generate<byte[] option>
             |> Gen.map (function
                 | None -> null
                 | Some bs -> new MemoryStream(bs))
@@ -63,5 +87,7 @@ module Utils =
             Scripting.TableContext.Initialize<'TRecord>(client, tableName, Throughput.Provisioned throughput)
 
         interface IAsyncLifetime with
-            member _.InitializeAsync() = System.Threading.Tasks.Task.CompletedTask
-            member _.DisposeAsync() = client.DeleteTableAsync(tableName)
+            member _.InitializeAsync() = ValueTask.CompletedTask
+
+        interface IAsyncDisposable with
+            member _.DisposeAsync() = ValueTask(client.DeleteTableAsync(tableName))

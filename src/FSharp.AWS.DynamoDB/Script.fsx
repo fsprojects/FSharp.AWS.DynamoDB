@@ -1,21 +1,24 @@
 ﻿#if USE_PUBLISHED_NUGET // If you don't want to do a local build first
 #r "nuget: FSharp.AWS.DynamoDB, *-*" // *-* to white-list the fact that all releases to date have been `-beta` sufficed
 #else
-#I "../../tests/FSharp.AWS.DynamoDB.Tests/bin/Debug/net8.0/"
+#I "../../tests/FSharp.AWS.DynamoDB.Tests/bin/Debug/net11.0/"
 #r "AWSSDK.Core.dll"
 #r "AWSSDK.DynamoDBv2.dll"
 #r "FSharp.AWS.DynamoDB.dll"
 #endif
 
 open System
+open System.Threading.Tasks
 
 open Amazon.DynamoDBv2
 
 open FSharp.AWS.DynamoDB
 open FSharp.AWS.DynamoDB.Scripting // non-Async overloads
 
+// Runs a task from FSI; GetResult rethrows the original exception rather than an AggregateException (unlike .Result)
+let run (t: Task<'T>) = t.GetAwaiter().GetResult()
+
 #if USE_CLOUD
-open Amazon.DynamoDBv2
 let ok, creds =
     Amazon.Runtime.CredentialManagement
         .CredentialProfileStoreChain()
@@ -28,7 +31,7 @@ let ddb =
 #else // Use Docker-hosted dynamodb-local instance
 // See https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.DownloadingAndRunning.html#docker for details of how to deploy a simulator instance
 #if USE_CREDS_FROM_ENV_VARS // 'AWS_ACCESS_KEY_ID' and 'AWS_SECRET_ACCESS_KEY' must be set for this to work
-let credentials = AWSCredentials.FromEnvironmentVariables()
+let credentials = Amazon.Runtime.EnvironmentVariablesAWSCredentials()
 #else
 // Credentials are not validated if connecting to local instance so anything will do (this avoids it looking for profiles to be configured)
 let credentials = Amazon.Runtime.BasicAWSCredentials("A", "A")
@@ -78,7 +81,7 @@ let value =
       Unions = [ A 42; B("42", 3) ] }
 
 let key = table.PutItem value
-table.GetItem key
+table.TryGetItem key
 
 table.PrimaryKey
 table.LocalSecondaryIndices
@@ -123,18 +126,19 @@ type internal CounterEntry =
 /// Represents a single Item in a Counters Table
 type Counter internal (table: TableContext<CounterEntry>, key: TableKey) =
 
-    static member internal Start(table: TableContext<CounterEntry>) = async {
+    static member internal Start(table: TableContext<CounterEntry>) = task {
         let initialEntry = { Id = Guid.NewGuid(); Value = 0L }
         let! key = table.PutItemAsync(initialEntry)
         return Counter(table, key)
     }
 
-    member _.Value = async {
-        let! current = table.GetItemAsync(key)
-        return current.Value
+    member _.Value = task {
+        match! table.TryGetItemAsync(key) with
+        | Some entry -> return entry.Value
+        | None -> return invalidOp "Counter has been deleted"
     }
 
-    member _.Incr() = async {
+    member _.Incr() = task {
         let! updated = table.UpdateItemAsync(key, <@ fun (e: CounterEntry) -> { e with Value = e.Value + 1L } @>)
         return updated.Value
     }
@@ -144,7 +148,7 @@ type Counter internal (table: TableContext<CounterEntry>, key: TableKey) =
 type EasyCounters private (table: TableContext<CounterEntry>) =
 
     // We only want to do the initialization bit once per instance of our application
-    static member Create(client: IAmazonDynamoDB, tableName: string) : Async<EasyCounters> = async {
+    static member Create(client: IAmazonDynamoDB, tableName: string) : Task<EasyCounters> = task {
         let table = TableContext<CounterEntry>(client, tableName)
         // Create the table if necessary. Verifies schema is correct if it has already been created
         // NOTE the hard coded initial throughput provisioning - arguably this belongs outside of your application logic
@@ -153,12 +157,12 @@ type EasyCounters private (table: TableContext<CounterEntry>) =
         return EasyCounters(table)
     }
 
-    member _.StartCounter() : Async<Counter> = Counter.Start table
+    member _.StartCounter() : Task<Counter> = Counter.Start table
 
 /// Variant of EasyCounters that splits the provisioning step from the (optional) validation that the table is present
 type SimpleCounters private (table: TableContext<CounterEntry>) =
 
-    static member Provision(client: IAmazonDynamoDB, tableName: string, readCapacityUnits, writeCapacityUnits) = async {
+    static member Provision(client: IAmazonDynamoDB, tableName: string, readCapacityUnits, writeCapacityUnits) = task {
         let table = TableContext<CounterEntry>(client, tableName)
         let provisionedThroughput = ProvisionedThroughput(readCapacityUnits, writeCapacityUnits)
         let throughput = Throughput.Provisioned provisionedThroughput
@@ -168,7 +172,7 @@ type SimpleCounters private (table: TableContext<CounterEntry>) =
         return! table.UpdateTableIfRequiredAsync(throughput, currentTableDescription = desc)
     }
 
-    static member ProvisionOnDemand(client: IAmazonDynamoDB, tableName: string) = async {
+    static member ProvisionOnDemand(client: IAmazonDynamoDB, tableName: string) = task {
         let table = TableContext<CounterEntry>(client, tableName)
         let throughput = Throughput.OnDemand
         let! desc = table.VerifyOrCreateTableAsync(throughput)
@@ -179,7 +183,7 @@ type SimpleCounters private (table: TableContext<CounterEntry>) =
     /// We only want to do the initialization bit once per instance of our application
     /// Similar to EasyCounters.Create in that it ensures the table is provisioned correctly
     /// However it will never actually create the table
-    static member CreateWithVerify(client: IAmazonDynamoDB, tableName: string) : Async<SimpleCounters> = async {
+    static member CreateWithVerify(client: IAmazonDynamoDB, tableName: string) : Task<SimpleCounters> = task {
         let table = TableContext<CounterEntry>(client, tableName)
         // This validates the Table has been created correctly
         // (in general this is a good idea, but it is an optional step so it can be skipped, i.e. see Create() below)
@@ -192,28 +196,27 @@ type SimpleCounters private (table: TableContext<CounterEntry>) =
         // NOTE we are skipping
         SimpleCounters(TableContext<CounterEntry>(client, tableName))
 
-    member _.StartCounter() : Async<Counter> = Counter.Start table
+    member _.StartCounter() : Task<Counter> = Counter.Start table
 
-let e = EasyCounters.Create(ddb, "testing") |> Async.RunSynchronously
-let e1 = e.StartCounter() |> Async.RunSynchronously
-let e2 = e.StartCounter() |> Async.RunSynchronously
-e1.Incr() |> Async.RunSynchronously
-e2.Incr() |> Async.RunSynchronously
+let e = EasyCounters.Create(ddb, "testing") |> run
+let e1 = e.StartCounter() |> run
+let e2 = e.StartCounter() |> run
+e1.Incr() |> run
+e2.Incr() |> run
 
 // First, we create it in On-Demand mode
-SimpleCounters.ProvisionOnDemand(ddb, "testing-pre-provisioned") |> Async.RunSynchronously
+SimpleCounters.ProvisionOnDemand(ddb, "testing-pre-provisioned") |> run
 // Then we flip it to Provisioned mode
-SimpleCounters.Provision(ddb, "testing-pre-provisioned", readCapacityUnits = 10L, writeCapacityUnits = 10L)
-|> Async.RunSynchronously
+SimpleCounters.Provision(ddb, "testing-pre-provisioned", readCapacityUnits = 10L, writeCapacityUnits = 10L) |> run
 // The consuming code can assume the provisioning has been carried out as part of the deploy
 // that allows the creation to be synchronous (and not impede application startup)
 let s = SimpleCounters.Create(ddb, "testing-pre-provisioned")
-let s1 = s.StartCounter() |> Async.RunSynchronously // Throws if Provision step has not been executed
-s1.Incr() |> Async.RunSynchronously
+let s1 = s.StartCounter() |> run // Throws if Provision step has not been executed
+s1.Incr() |> run
 
 // Alternately, we can have the app do an extra call (and have some asynchronous initialization work) to check the table is ready
-let v = SimpleCounters.CreateWithVerify(ddb, "testing-not-present") |> Async.RunSynchronously // Throws, as table not present
-let v2 = v.StartCounter() |> Async.RunSynchronously
-v2.Incr() |> Async.RunSynchronously
+let v = SimpleCounters.CreateWithVerify(ddb, "testing-not-present") |> run // Throws, as table not present
+let v2 = v.StartCounter() |> run
+v2.Incr() |> run
 
 // (TOCONSIDER: Illustrate how to use AsyncCacheCell from https://github.com/jet/equinox/blob/master/src/Equinox.Core/AsyncCacheCell.fs to make Verify call lazy)

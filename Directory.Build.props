@@ -1,0 +1,25 @@
+<Project>
+    <PropertyGroup>
+        <WarningLevel>5</WarningLevel>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    </PropertyGroup>
+
+    <!-- Reproducible builds: embedded PDB + SourceLink; set CI=true for local release builds to strip local paths -->
+    <PropertyGroup>
+        <DebugType>embedded</DebugType>
+        <PublishRepositoryUrl>true</PublishRepositoryUrl>
+        <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true' Or '$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    </PropertyGroup>
+
+    <!-- NuGet Metadata -->
+    <PropertyGroup>
+        <GenerateDocumentationFile>true</GenerateDocumentationFile>
+        <Description>An idiomatic F# wrapper for the AWS DynamoDB SDK.</Description>
+        <Authors>Eirik Tsarpalis</Authors>
+        <Copyright>Copyright 2016</Copyright>
+        <PackageLicenseExpression>MIT</PackageLicenseExpression>
+        <PackageProjectUrl>https://github.com/fsprojects/FSharp.AWS.DynamoDB</PackageProjectUrl>
+        <PackageTags>fsharp, f#, aws, amazon, dynamodb</PackageTags>
+    </PropertyGroup>
+</Project>

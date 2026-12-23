@@ -57,6 +57,8 @@ module UpdateExprTypes =
 
           Optional: string option
 
+          OptionalValue: int64 option
+
           List: int64 list
 
           Map: Map<string, int64>
@@ -68,6 +70,14 @@ module UpdateExprTypes =
           ByteSet: Set<byte[]> }
 
     type R = UpdateExprRecord
+
+    type StrictRecord =
+        { [<HashKey>]
+          HashKey: string
+          [<NoDefaultValue>]
+          Strict: int64
+          Lenient: int64
+          Counts: Map<string, int64> }
 
 type ``Update Expression Tests``(fixture: TableFixture) =
 
@@ -84,6 +94,7 @@ type ``Update Expression Tests``(fixture: TableFixture) =
           Guid = Guid.NewGuid()
           Bool = false
           Optional = Some(guid ())
+          OptionalValue = None
           Ref = ref (guid ())
           Bytes = Guid.NewGuid().ToByteArray()
           Nested = { NV = guid (); NE = enum<Enum> (int (rand ()) % 3) }
@@ -273,6 +284,92 @@ type ``Update Expression Tests``(fixture: TableFixture) =
         test <@ item.String = item'.String @>
 
     [<Fact>]
+    let ``Increment missing optional number with defaultArg`` () =
+        let item = { mkItem () with OptionalValue = None }
+        let key = table.PutItem item
+        let incr = <@ fun (r: R) -> { r with OptionalValue = Some(defaultArg r.OptionalValue 0L + 1L) } @>
+        let once = (table.UpdateItem(key, incr)).OptionalValue
+        test <@ Some 1L = once @>
+        let twice = (table.UpdateItem(key, incr)).OptionalValue
+        test <@ Some 2L = twice @>
+
+    [<Fact>]
+    let ``Decrement missing optional number with defaultArg`` () =
+        let item = { mkItem () with OptionalValue = None }
+        let key = table.PutItem item
+        let item' = table.UpdateItem(key, <@ fun (r: R) -> { r with OptionalValue = Some(defaultArg r.OptionalValue 10L - 1L) } @>)
+        test <@ Some 9L = item'.OptionalValue @>
+
+    [<Fact>]
+    let ``Arithmetic treats a missing non-optional number as its default`` () =
+        let item = mkItem ()
+        let key = table.PutItem item
+        clearAttribute table key "Value"
+        let item' = table.UpdateItem(key, <@ fun (r: R) -> { r with Value = r.Value + 2L } @>)
+        test <@ 2L = item'.Value @>
+
+    [<Fact>]
+    let ``List append treats a missing non-optional list as empty`` () =
+        let item = mkItem ()
+        let key = table.PutItem item
+        clearAttribute table key "List"
+        let appended = (table.UpdateItem(key, <@ fun (r: R) -> { r with List = r.List @ [ 42L ] } @>)).List
+        test <@ [ 42L ] = appended @>
+        clearAttribute table key "List"
+        let consed = (table.UpdateItem(key, <@ fun (r: R) -> { r with List = 42L :: r.List } @>)).List
+        test <@ [ 42L ] = consed @>
+
+    [<Fact>]
+    let ``Missing default is not applied to NoDefaultValue properties or map elements`` () =
+        let template = RecordTemplate.Define<StrictRecord>()
+        let strict = template.PrecomputeUpdateExpr <@ fun r -> { r with Strict = r.Strict + 1L } @>
+        let lenient = template.PrecomputeUpdateExpr <@ fun r -> { r with Lenient = r.Lenient + 1L } @>
+        let mapElem = template.PrecomputeUpdateExpr <@ fun r -> { r with Counts = r.Counts |> Map.add "k" (r.Counts["k"] + 1L) } @>
+        test <@ not (strict.Expression.Contains "if_not_exists") @>
+        test <@ lenient.Expression.Contains "if_not_exists" @>
+        test <@ not (mapElem.Expression.Contains "if_not_exists") @>
+
+    [<Fact>]
+    let ``Increment missing or existing non-optional number with defaultArg`` () =
+        let item = { mkItem () with Value = 40L }
+        let key = table.PutItem item
+        let incr = <@ fun (r: R) -> { r with Value = defaultArg (Some r.Value) 0L + 2L } @>
+        let existing = (table.UpdateItem(key, incr)).Value
+        test <@ 42L = existing @>
+        clearAttribute table key "Value"
+        let missing = (table.UpdateItem(key, incr)).Value
+        test <@ 2L = missing @>
+
+    [<Fact>]
+    let ``Append to missing or existing list with defaultArg`` () =
+        let item = { mkItem () with List = [ 1L; 2L ] }
+        let key = table.PutItem item
+        let append = <@ fun (r: R) -> { r with List = defaultArg (Some r.List) [] @ [ 42L ] } @>
+        let existing = (table.UpdateItem(key, append)).List
+        test <@ [ 1L; 2L; 42L ] = existing @>
+        clearAttribute table key "List"
+        let missing = (table.UpdateItem(key, append)).List
+        test <@ [ 42L ] = missing @>
+
+    [<Fact>]
+    let ``Parametric defaultArg in arithmetic and list append`` () =
+        let item = { mkItem () with OptionalValue = None }
+        let key = table.PutItem item
+        clearAttribute table key "List"
+        let incr = table.Template.PrecomputeUpdateExpr <@ fun d (r: R) -> { r with OptionalValue = Some(defaultArg r.OptionalValue d + 1L) } @>
+        let incremented = (table.UpdateItem(key, incr 10L)).OptionalValue
+        test <@ Some 11L = incremented @>
+        // An empty default only has no representation once applied
+        let append = table.Template.PrecomputeUpdateExpr <@ fun d (r: R) -> { r with List = defaultArg (Some r.List) d @ [ 1L ] } @>
+        let appended = (table.UpdateItem(key, append [])).List
+        test <@ [ 1L ] = appended @>
+
+    [<Fact>]
+    let ``defaultArg is rejected as an ADD operand`` () =
+        fun () -> table.Template.PrecomputeUpdateExpr <@ fun (r: R) -> { r with IntSet = r.IntSet |> Set.add (defaultArg r.OptionalValue 0L) } @>
+        |> shouldFailwith<_, ArgumentException>
+
+    [<Fact>]
     let ``Update int set with add element`` () =
         let item = { mkItem () with IntSet = set [ 1L; 2L ] }
         let key = table.PutItem item
@@ -343,6 +440,16 @@ type ``Update Expression Tests``(fixture: TableFixture) =
         test <@ Some 3L = item'.Map.TryFind "C" @>
 
     [<Fact>]
+    let ``Update map with special characters or reserved words in key`` () =
+        let k = "a.b:c_d-e+" + guid ()
+        let item = { mkItem () with Map = Map.ofList [ ("Size", 1L) ] }
+        let key = table.PutItem item
+        let item' = table.UpdateItem(key, <@ fun (r: R) -> { r with Map = r.Map |> Map.add k 2L } @>)
+        test <@ Some 2L = item'.Map.TryFind k @>
+        let item'' = table.UpdateItem(key, <@ fun (r: R) -> { r with Map = r.Map |> Map.remove "Size" } @>)
+        test <@ Map.ofList [ k, 2L ] = item''.Map @>
+
+    [<Fact>]
     let ``Update map with remove element`` () =
         let item = { mkItem () with Map = Map.ofList [ ("A", 1L); ("B", 2L) ] }
         let key = table.PutItem item
@@ -401,8 +508,8 @@ type ``Update Expression Tests``(fixture: TableFixture) =
 
         |> shouldFailwith<_, ConditionalCheckFailedException>
 
-        let item' = table.GetItem key
-        test <@ item.Value = item'.Value @>
+        let item' = table.TryGetItem key
+        test <@ Some item.Value = (item' |> Option.map _.Value) @>
 
     [<Fact>]
     let ``SET an attribute`` () =
@@ -460,8 +567,8 @@ type ``Update Expression Tests``(fixture: TableFixture) =
 
         |> shouldFailwith<_, ArgumentException>
 
-        let item' = table.GetItem key
-        test <@ item.Value = item'.Value @>
+        let item' = table.TryGetItem key
+        test <@ Some item.Value = (item' |> Option.map _.Value) @>
 
     [<Fact>]
     let ``Simple Parametric Updater 1`` () =
